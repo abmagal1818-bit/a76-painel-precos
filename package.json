@@ -1,0 +1,14 @@
+{
+  "name": "a76-painel-precos",
+  "version": "1.0.0",
+  "private": true,
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "@supabase/supabase-js": "^2.45.4",
+    "cookie-session": "^2.1.0"
+  }
+}
