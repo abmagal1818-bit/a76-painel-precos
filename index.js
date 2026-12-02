@@ -44,16 +44,23 @@ function layout(title, body) {
   .card h2 { margin: 0 0 6px; font-size: 17px; }
   .meta { color: #9aa0ad; font-size: 13px; margin-bottom: 10px; }
   .fotos { display: flex; gap: 8px; overflow-x: auto; margin-bottom: 12px; }
-  .fotos img { height: 110px; border-radius: 6px; object-fit: cover; flex-shrink: 0; }
+  .foto-item { position: relative; flex-shrink: 0; }
+  .fotos img { height: 110px; border-radius: 6px; object-fit: cover; display: block; }
+  .remover-foto-form { position: absolute; top: -8px; right: -8px; margin: 0; }
+  .remover-foto-form button { background: #b23b3b; color: #fff; border: 2px solid #181c24; border-radius: 50%; width: 26px; height: 26px; font-size: 14px; line-height: 1; cursor: pointer; display: flex; align-items: center; justify-content: center; }
+  .remover-foto-form button:hover { background: #d14747; }
   .semfoto { color: #d79a2b; font-size: 13px; margin-bottom: 12px; }
   .opcionais { font-size: 12px; margin-bottom: 12px; }
   .opcionais span { display: inline-block; background: #2a2e37; color: #cbd0db; border-radius: 4px; padding: 2px 8px; margin: 2px 4px 2px 0; }
   .opcionais span.alerta { background: #3a2a14; color: #e0a94a; }
   .descricao { white-space: pre-wrap; font-size: 13px; color: #c7ccd6; background: #10131a; border-radius: 6px; padding: 10px; margin-bottom: 14px; max-height: 180px; overflow-y: auto; }
-  form.aprovar { display: flex; gap: 8px; align-items: center; }
+  .acoes { display: flex; gap: 8px; align-items: center; }
+  form.aprovar { display: flex; gap: 8px; align-items: center; flex: 1; }
   form.aprovar input[type=text] { flex: 1; background: #10131a; border: 1px solid #2a2e37; color: #fff; padding: 10px 12px; border-radius: 6px; font-size: 15px; }
-  form.aprovar button { background: #2f7d46; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-size: 14px; cursor: pointer; }
+  form.aprovar button { background: #2f7d46; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-size: 14px; cursor: pointer; white-space: nowrap; }
   form.aprovar button:hover { background: #35914f; }
+  form.pular button { background: #3a3f4a; color: #cbd0db; border: 1px solid #4a505c; padding: 10px 14px; border-radius: 6px; font-size: 14px; cursor: pointer; white-space: nowrap; }
+  form.pular button:hover { background: #454b58; }
   .vazio { text-align: center; color: #8a909c; padding: 60px 20px; }
   .login-box { max-width: 340px; margin: 80px auto; background: #181c24; border: 1px solid #2a2e37; border-radius: 10px; padding: 28px; }
   .login-box h1 { font-size: 20px; margin-top: 0; }
@@ -119,7 +126,17 @@ app.get('/', requireAuth, async (req, res) => {
     .map((v) => {
       const fotos = Array.isArray(v.fotos) ? v.fotos : [];
       const fotosHtml = fotos.length
-        ? `<div class="fotos">${fotos.map((f) => `<img src="${f}" loading="lazy">`).join('')}</div>`
+        ? `<div class="fotos">${fotos
+            .map(
+              (f, i) => `<div class="foto-item">
+                <img src="${f}" loading="lazy">
+                <form class="remover-foto-form" method="POST" action="/remover-foto/${v.id}">
+                  <input type="hidden" name="idx" value="${i}">
+                  <button type="submit" title="Remover essa foto" onclick="return confirm('Remover essa foto do anúncio?')">✕</button>
+                </form>
+              </div>`
+            )
+            .join('')}</div>`
         : `<div class="semfoto">⚠ sem fotos ainda</div>`;
       const opcionais = Array.isArray(v.opcionais) ? v.opcionais : [];
       const opcionaisHtml = opcionais.length
@@ -136,10 +153,15 @@ app.get('/', requireAuth, async (req, res) => {
         ${fotosHtml}
         ${opcionaisHtml}
         <div class="descricao">${escapeHtml(v.descricao || '')}</div>
-        <form class="aprovar" method="POST" action="/aprovar/${v.id}">
-          <input type="text" name="preco" placeholder="Preço de venda (ex: 45900)" value="${precoSugerido}" required>
-          <button type="submit">Aprovar e publicar</button>
-        </form>
+        <div class="acoes">
+          <form class="aprovar" method="POST" action="/aprovar/${v.id}">
+            <input type="text" name="preco" placeholder="Preço de venda (ex: 45900)" value="${precoSugerido}" required>
+            <button type="submit">Aprovar e publicar</button>
+          </form>
+          <form class="pular" method="POST" action="/pular/${v.id}">
+            <button type="submit" onclick="return confirm('Pular esse anúncio? Ele sai da lista e não será publicado.')">Pular anúncio</button>
+          </form>
+        </div>
       </div>`;
     })
     .join('');
@@ -171,6 +193,65 @@ app.post('/aprovar/:id', requireAuth, async (req, res) => {
 
   if (error) {
     return res.status(500).send(layout('Erro', `<main><p>Erro ao salvar: ${error.message}</p><p><a href="/">Voltar</a></p></main>`));
+  }
+
+  res.redirect('/');
+});
+
+app.post('/pular/:id', requireAuth, async (req, res) => {
+  const { id } = req.params;
+
+  if (!id) {
+    return res.status(400).send(layout('Erro', '<main><p>Id inválido.</p><p><a href="/">Voltar</a></p></main>'));
+  }
+
+  const { error } = await supabase
+    .from('veiculos')
+    .update({ status: 'descartado' })
+    .eq('id', id);
+
+  if (error) {
+    return res.status(500).send(layout('Erro', `<main><p>Erro ao pular: ${error.message}</p><p><a href="/">Voltar</a></p></main>`));
+  }
+
+  res.redirect('/');
+});
+
+app.post('/remover-foto/:id', requireAuth, async (req, res) => {
+  const { id } = req.params;
+  const idx = parseInt(req.body.idx, 10);
+
+  if (!id || Number.isNaN(idx) || idx < 0) {
+    return res.status(400).send(layout('Erro', '<main><p>Índice de foto inválido.</p><p><a href="/">Voltar</a></p></main>'));
+  }
+
+  const { data: veiculo, error: fetchError } = await supabase
+    .from('veiculos')
+    .select('fotos, foto_capa')
+    .eq('id', id)
+    .single();
+
+  if (fetchError || !veiculo) {
+    return res.status(500).send(layout('Erro', `<main><p>Erro ao buscar veículo: ${fetchError ? fetchError.message : 'não encontrado'}</p><p><a href="/">Voltar</a></p></main>`));
+  }
+
+  const fotos = Array.isArray(veiculo.fotos) ? [...veiculo.fotos] : [];
+  if (idx >= fotos.length) {
+    return res.redirect('/');
+  }
+
+  const removida = fotos[idx];
+  fotos.splice(idx, 1);
+
+  const novaCapa = veiculo.foto_capa === removida ? (fotos[0] || null) : veiculo.foto_capa;
+
+  const { error: updateError } = await supabase
+    .from('veiculos')
+    .update({ fotos, foto_capa: novaCapa })
+    .eq('id', id);
+
+  if (updateError) {
+    return res.status(500).send(layout('Erro', `<main><p>Erro ao remover foto: ${updateError.message}</p><p><a href="/">Voltar</a></p></main>`));
   }
 
   res.redirect('/');
