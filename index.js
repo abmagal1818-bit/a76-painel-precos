@@ -1,5 +1,7 @@
 const express = require('express');
 const cookieSession = require('cookie-session');
+const multer = require('multer');
+const crypto = require('crypto');
 const { createClient } = require('@supabase/supabase-js');
 
 const PORT = process.env.PORT || 10000;
@@ -7,6 +9,7 @@ const PANEL_SENHA = process.env.PANEL_SENHA || '';
 const SESSION_SECRET = process.env.SESSION_SECRET || 'troque-essa-chave';
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
+const SUPABASE_BUCKET = process.env.SUPABASE_BUCKET || 'repasse-raw';
 
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
   console.error('[Painel] Faltam SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY nas env vars.');
@@ -16,8 +19,14 @@ const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
   db: { schema: 'public' },
 });
 
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 20 },
+});
+
 const app = express();
 app.use(express.urlencoded({ extended: true }));
+app.use(express.json());
 app.use(
   cookieSession({
     name: 'a76_painel_sessao',
@@ -25,6 +34,21 @@ app.use(
     maxAge: 30 * 24 * 60 * 60 * 1000,
   })
 );
+
+const CAMBIO_OPCOES = ['automatico', 'manual', 'semi-automatico', 'cvt'];
+const COMBUSTIVEL_OPCOES = ['flex', 'gasolina', 'diesel', 'eletrico', 'hibrido'];
+const STATUS_OPCOES = ['disponivel', 'preparacao', 'aguardando_publicacao', 'publicado', 'reservado', 'vendido', 'descartado'];
+
+const STATUS_LABEL = {
+  disponivel: 'Disponível',
+  preparacao: 'Em preparação',
+  aguardando_publicacao: 'Aguardando publicação',
+  aguardando_preco: 'Aguardando preço',
+  publicado: 'Publicado',
+  reservado: 'Reservado',
+  vendido: 'Vendido',
+  descartado: 'Descartado',
+};
 
 function layout(title, body) {
   return `<!doctype html>
@@ -36,9 +60,13 @@ function layout(title, body) {
 <style>
   * { box-sizing: border-box; }
   body { font-family: -apple-system, Segoe UI, Roboto, Arial, sans-serif; background: #0f1115; color: #e8e8e8; margin: 0; padding: 0 0 60px; }
-  header { background: #171a21; padding: 16px 20px; border-bottom: 1px solid #2a2e37; position: sticky; top: 0; z-index: 5; display: flex; justify-content: space-between; align-items: center; }
-  header h1 { font-size: 18px; margin: 0; }
-  header a { color: #9ab; text-decoration: none; font-size: 13px; }
+  header { background: #171a21; padding: 14px 20px; border-bottom: 1px solid #2a2e37; position: sticky; top: 0; z-index: 5; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; }
+  header h1 { font-size: 17px; margin: 0; white-space: nowrap; }
+  nav.topnav { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; }
+  nav.topnav a { color: #9ab; text-decoration: none; font-size: 13px; padding: 6px 10px; border-radius: 6px; }
+  nav.topnav a.ativo { background: #2a2e37; color: #fff; }
+  nav.topnav a.novo { background: #2f7d46; color: #fff; }
+  nav.topnav a.sair { color: #d08a8a; }
   main { max-width: 900px; margin: 0 auto; padding: 20px; }
   .card { background: #181c24; border: 1px solid #2a2e37; border-radius: 10px; padding: 16px; margin-bottom: 16px; }
   .card h2 { margin: 0 0 6px; font-size: 17px; }
@@ -54,20 +82,47 @@ function layout(title, body) {
   .opcionais span { display: inline-block; background: #2a2e37; color: #cbd0db; border-radius: 4px; padding: 2px 8px; margin: 2px 4px 2px 0; }
   .opcionais span.alerta { background: #3a2a14; color: #e0a94a; }
   .descricao { white-space: pre-wrap; font-size: 13px; color: #c7ccd6; background: #10131a; border-radius: 6px; padding: 10px; margin-bottom: 14px; max-height: 180px; overflow-y: auto; }
-  .acoes { display: flex; gap: 8px; align-items: center; }
-  form.aprovar { display: flex; gap: 8px; align-items: center; flex: 1; }
+  .acoes { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  form.aprovar { display: flex; gap: 8px; align-items: center; flex: 1; min-width: 220px; }
   form.aprovar input[type=text] { flex: 1; background: #10131a; border: 1px solid #2a2e37; color: #fff; padding: 10px 12px; border-radius: 6px; font-size: 15px; }
   form.aprovar button { background: #2f7d46; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-size: 14px; cursor: pointer; white-space: nowrap; }
   form.aprovar button:hover { background: #35914f; }
-  form.pular button { background: #3a3f4a; color: #cbd0db; border: 1px solid #4a505c; padding: 10px 14px; border-radius: 6px; font-size: 14px; cursor: pointer; white-space: nowrap; }
-  form.pular button:hover { background: #454b58; }
+  form.pular button, .botao-secundario { background: #3a3f4a; color: #cbd0db; border: 1px solid #4a505c; padding: 10px 14px; border-radius: 6px; font-size: 14px; cursor: pointer; white-space: nowrap; text-decoration: none; display: inline-block; }
+  form.pular button:hover, .botao-secundario:hover { background: #454b58; }
+  form.excluir button { background: #7a2020; color: #fff; border: 1px solid #932727; padding: 10px 14px; border-radius: 6px; font-size: 14px; cursor: pointer; }
+  form.excluir button:hover { background: #932727; }
   .vazio { text-align: center; color: #8a909c; padding: 60px 20px; }
   .login-box { max-width: 340px; margin: 80px auto; background: #181c24; border: 1px solid #2a2e37; border-radius: 10px; padding: 28px; }
   .login-box h1 { font-size: 20px; margin-top: 0; }
   .login-box input { width: 100%; background: #10131a; border: 1px solid #2a2e37; color: #fff; padding: 10px 12px; border-radius: 6px; font-size: 15px; margin-bottom: 12px; }
   .login-box button { width: 100%; background: #2f7d46; color: #fff; border: none; padding: 11px; border-radius: 6px; font-size: 15px; cursor: pointer; }
   .erro { color: #e06c6c; font-size: 13px; margin-bottom: 10px; }
+  .ok { color: #7cce93; font-size: 13px; margin-bottom: 10px; }
   .codigo { color: #6ea8ff; font-weight: 600; }
+  .badge { display: inline-block; font-size: 11px; padding: 3px 9px; border-radius: 999px; background: #2a2e37; color: #cbd0db; margin-left: 8px; vertical-align: middle; }
+  .badge.publicado { background: #1f4a2c; color: #7cce93; }
+  .badge.descartado { background: #4a2020; color: #e0a0a0; }
+  .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .form-grid .full { grid-column: 1 / -1; }
+  .campo label { display: block; font-size: 12px; color: #9aa0ad; margin-bottom: 4px; }
+  .campo input[type=text], .campo input[type=number], .campo select, .campo textarea { width: 100%; background: #10131a; border: 1px solid #2a2e37; color: #fff; padding: 10px 12px; border-radius: 6px; font-size: 14px; font-family: inherit; }
+  .campo textarea { min-height: 120px; resize: vertical; }
+  .campo-check { display: flex; align-items: center; gap: 8px; font-size: 13px; color: #cbd0db; }
+  .fipe-box { background: #10131a; border: 1px dashed #3a3f4a; border-radius: 8px; padding: 12px; margin: 6px 0 4px; font-size: 13px; }
+  .fipe-box button { background: #2f5d7d; color: #fff; border: none; padding: 8px 14px; border-radius: 6px; font-size: 13px; cursor: pointer; }
+  .fipe-box button:hover { background: #366e93; }
+  .fipe-resultado { margin-top: 8px; font-size: 12px; color: #9aa0ad; }
+  .acoes-form { margin-top: 18px; display: flex; gap: 10px; }
+  .acoes-form button[type=submit] { background: #2f7d46; color: #fff; border: none; padding: 12px 22px; border-radius: 6px; font-size: 15px; cursor: pointer; }
+  .voltar-link { color: #9ab; text-decoration: none; font-size: 13px; }
+  table.lista { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.lista th, table.lista td { text-align: left; padding: 10px 8px; border-bottom: 1px solid #2a2e37; }
+  table.lista th { color: #9aa0ad; font-weight: 500; font-size: 12px; }
+  table.lista img.thumb { height: 50px; width: 70px; object-fit: cover; border-radius: 4px; }
+  .lista-acoes { display: flex; gap: 6px; flex-wrap: wrap; }
+  .lista-acoes a, .lista-acoes button { font-size: 12px; padding: 6px 10px; border-radius: 5px; text-decoration: none; }
+  .link-editar { background: #2a2e37; color: #cbd0db; }
+  .link-editar:hover { background: #343a46; }
 </style>
 </head>
 <body>
@@ -76,18 +131,136 @@ ${body}
 </html>`;
 }
 
+function navHeader(ativo) {
+  const link = (href, texto, classeExtra) => {
+    const ativoClasse = ativo === href ? ' ativo' : '';
+    return `<a class="${classeExtra || ''}${ativoClasse}" href="${href}">${texto}</a>`;
+  };
+  return `<header>
+    <h1>Painel A76 Motors</h1>
+    <nav class="topnav">
+      ${link('/', 'Aguardando preço')}
+      ${link('/veiculos', 'Todos os veículos')}
+      ${link('/veiculos/novo', '+ Novo veículo', 'novo')}
+      <a class="sair" href="/sair">Sair</a>
+    </nav>
+  </header>`;
+}
+
 function requireAuth(req, res, next) {
   if (req.session && req.session.autenticado) return next();
   return res.redirect('/login');
 }
 
+function escapeHtml(str) {
+  return String(str || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function selectOptions(opcoes, atual, labels) {
+  return opcoes
+    .map((o) => `<option value="${escapeHtml(o)}"${o === atual ? ' selected' : ''}>${escapeHtml((labels && labels[o]) || o)}</option>`)
+    .join('');
+}
+
+// ---------- FIPE: mesma lógica usada no sub-workflow "A76 - Consulta FIPE" ----------
+const FIPE_BASE = 'https://parallelum.com.br/fipe/api/v1/carros';
+
+function normalizarFipe(s) {
+  return String(s || '').toUpperCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^A-Z0-9]/g, '');
+}
+function normalizarFipeEspaco(s) {
+  return String(s || '').toUpperCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^A-Z0-9]/g, ' ').trim();
+}
+
+async function fipeFetch(url) {
+  const resp = await fetch(url, { signal: AbortSignal.timeout(15000) });
+  if (!resp.ok) throw new Error(`FIPE respondeu ${resp.status}`);
+  return resp.json();
+}
+
+async function fipeBuscarValor(marca, modelo, ano) {
+  const marcas = await fipeFetch(`${FIPE_BASE}/marcas`);
+  const alvoMarca = normalizarFipe(marca);
+  let marcaMatch = marcas.find((m) => normalizarFipe(m.nome) === alvoMarca);
+  if (!marcaMatch) marcaMatch = marcas.find((m) => normalizarFipe(m.nome).includes(alvoMarca) || alvoMarca.includes(normalizarFipe(m.nome)));
+  if (!marcaMatch) return { encontrado: false, motivo: 'Marca não encontrada na tabela FIPE.' };
+
+  const modelosResp = await fipeFetch(`${FIPE_BASE}/marcas/${marcaMatch.codigo}/modelos`);
+  const modelos = modelosResp.modelos || [];
+  const alvoPalavras = normalizarFipeEspaco(modelo).split(' ').filter(Boolean);
+  const pontuado = modelos.map((m) => {
+    const nomeNorm = normalizarFipeEspaco(m.nome);
+    const pontos = alvoPalavras.filter((p) => nomeNorm.includes(p)).length;
+    return { m, pontos };
+  });
+  pontuado.sort((a, b) => b.pontos - a.pontos);
+  const modeloMatch = pontuado[0] && pontuado[0].pontos > 0 ? pontuado[0].m : null;
+  if (!modeloMatch) return { encontrado: false, motivo: 'Modelo não encontrado na tabela FIPE.', marcaNomeFipe: marcaMatch.nome };
+
+  const anos = await fipeFetch(`${FIPE_BASE}/marcas/${marcaMatch.codigo}/modelos/${modeloMatch.codigo}/anos`);
+  const anoAlvo = String(ano || '').split('/')[0].trim();
+  let anoMatch = anos.find((a) => String(a.nome).startsWith(anoAlvo));
+  if (!anoMatch && anos.length) anoMatch = anos[0];
+  if (!anoMatch) return { encontrado: false, motivo: 'Ano não encontrado na tabela FIPE.', marcaNomeFipe: marcaMatch.nome, modeloNomeFipe: modeloMatch.nome };
+
+  const valor = await fipeFetch(`${FIPE_BASE}/marcas/${marcaMatch.codigo}/modelos/${modeloMatch.codigo}/anos/${anoMatch.codigo}`);
+  const valorStr = String(valor.Valor || '').replace('R$', '').trim();
+  const valorNum = parseFloat(valorStr.replace(/\./g, '').replace(',', '.'));
+  return {
+    encontrado: true,
+    valor: valorNum || null,
+    codigoFipe: valor.CodigoFipe || null,
+    marcaNomeFipe: marcaMatch.nome,
+    modeloNomeFipe: modeloMatch.nome,
+    anoNomeFipe: anoMatch.nome,
+    combustivelFipe: valor.Combustivel || null,
+  };
+}
+
+app.get('/api/fipe/buscar', requireAuth, async (req, res) => {
+  const { marca, modelo, ano } = req.query;
+  if (!marca || !modelo) {
+    return res.status(400).json({ encontrado: false, motivo: 'Informe marca e modelo.' });
+  }
+  try {
+    const resultado = await fipeBuscarValor(marca, modelo, ano);
+    res.json(resultado);
+  } catch (err) {
+    console.error('[Painel] Erro ao consultar FIPE:', err.message);
+    res.status(502).json({ encontrado: false, motivo: 'Erro ao consultar a FIPE: ' + err.message });
+  }
+});
+
+// ---------- Upload de fotos para o Supabase Storage ----------
+async function enviarFotos(files) {
+  const urls = [];
+  for (const file of files || []) {
+    const extPorMime = { 'image/jpeg': 'jpg', 'image/jpg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+    const ext = extPorMime[file.mimetype] || 'jpg';
+    const caminho = `manual-uploads/${Date.now()}-${crypto.randomUUID()}.${ext}`;
+    const { error } = await supabase.storage.from(SUPABASE_BUCKET).upload(caminho, file.buffer, {
+      contentType: file.mimetype,
+      upsert: false,
+    });
+    if (error) throw new Error('Falha no upload da foto: ' + error.message);
+    const { data } = supabase.storage.from(SUPABASE_BUCKET).getPublicUrl(caminho);
+    urls.push(data.publicUrl);
+  }
+  return urls;
+}
+
+// ---------- Login ----------
 app.get('/login', (req, res) => {
   const erro = req.query.erro ? '<div class="erro">Senha incorreta.</div>' : '';
   res.send(
     layout(
       'Login',
       `<main><div class="login-box">
-        <h1>Painel A76 - Preços</h1>
+        <h1>Painel A76 Motors</h1>
         ${erro}
         <form method="POST" action="/login">
           <input type="password" name="senha" placeholder="Senha" autofocus required>
@@ -111,6 +284,7 @@ app.get('/sair', (req, res) => {
   res.redirect('/login');
 });
 
+// ---------- Página 1: aguardando preço (fluxo automático existente) ----------
 app.get('/', requireAuth, async (req, res) => {
   const { data, error } = await supabase
     .from('veiculos')
@@ -161,16 +335,15 @@ app.get('/', requireAuth, async (req, res) => {
           <form class="pular" method="POST" action="/pular/${v.id}">
             <button type="submit" onclick="return confirm('Pular esse anúncio? Ele sai da lista e não será publicado.')">Pular anúncio</button>
           </form>
+          <a class="botao-secundario" href="/veiculos/${v.id}/editar">Editar tudo</a>
         </div>
       </div>`;
     })
     .join('');
 
-  const body = `<header>
-    <h1>Painel A76 - Aprovação de preço (${(data || []).length})</h1>
-    <a href="/sair">Sair</a>
-  </header>
+  const body = `${navHeader('/')}
   <main>
+    <h2 style="font-size:15px;color:#9aa0ad;font-weight:500;">Aguardando aprovação de preço (${(data || []).length})</h2>
     ${cards || '<div class="vazio">Nenhum veículo aguardando preço no momento.</div>'}
   </main>`;
 
@@ -257,12 +430,321 @@ app.post('/remover-foto/:id', requireAuth, async (req, res) => {
   res.redirect('/');
 });
 
-function escapeHtml(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+// ---------- Página 2: lista completa de veículos (administração) ----------
+app.get('/veiculos', requireAuth, async (req, res) => {
+  const filtroStatus = req.query.status || '';
+  let query = supabase.from('veiculos').select('*').order('criado_em', { ascending: false });
+  if (filtroStatus) query = query.eq('status', filtroStatus);
+
+  const { data, error } = await query;
+  if (error) {
+    return res.status(500).send(layout('Erro', `<main><p>Erro ao buscar veículos: ${error.message}</p></main>`));
+  }
+
+  const filtros = ['', ...STATUS_OPCOES]
+    .map((s) => {
+      const label = s === '' ? 'Todos' : STATUS_LABEL[s] || s;
+      const ativo = filtroStatus === s ? ' ativo' : '';
+      return `<a class="botao-secundario${ativo}" style="padding:6px 12px;font-size:12px;" href="/veiculos${s ? '?status=' + s : ''}">${label}</a>`;
+    })
+    .join(' ');
+
+  const linhas = (data || [])
+    .map((v) => {
+      const capa = v.foto_capa || (Array.isArray(v.fotos) && v.fotos[0]) || '';
+      const thumb = capa ? `<img class="thumb" src="${capa}" loading="lazy">` : '<div class="thumb" style="background:#10131a;border-radius:4px;width:70px;height:50px;"></div>';
+      const anoTxt = v.ano_fabricacao ? `${v.ano_fabricacao}/${v.ano_modelo || v.ano_fabricacao}` : '-';
+      const badgeClasse = v.status === 'publicado' || v.publicado ? 'publicado' : v.status === 'descartado' ? 'descartado' : '';
+      return `<tr>
+        <td>${thumb}</td>
+        <td><span class="codigo">${escapeHtml(v.codigo || '-')}</span></td>
+        <td>${escapeHtml(v.marca || '')} ${escapeHtml(v.modelo || '')}</td>
+        <td>${anoTxt}</td>
+        <td>${v.preco ? 'R$ ' + Number(v.preco).toLocaleString('pt-BR') : '-'}</td>
+        <td><span class="badge ${badgeClasse}">${escapeHtml(STATUS_LABEL[v.status] || v.status)}</span></td>
+        <td>
+          <div class="lista-acoes">
+            <a class="link-editar" href="/veiculos/${v.id}/editar">Editar</a>
+            <form class="excluir" method="POST" action="/veiculos/${v.id}/excluir" onsubmit="return confirm('Excluir ${escapeHtml(v.codigo || 'esse carro')} permanentemente? Essa ação não pode ser desfeita.')">
+              <button type="submit">Excluir</button>
+            </form>
+          </div>
+        </td>
+      </tr>`;
+    })
+    .join('');
+
+  const body = `${navHeader('/veiculos')}
+  <main>
+    <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+      <h2 style="font-size:15px;color:#9aa0ad;font-weight:500;margin:0;">Todos os veículos (${(data || []).length})</h2>
+      <div>${filtros}</div>
+    </div>
+    ${
+      (data || []).length
+        ? `<div class="card" style="padding:0;overflow-x:auto;"><table class="lista">
+            <thead><tr><th></th><th>Código</th><th>Carro</th><th>Ano</th><th>Preço</th><th>Status</th><th></th></tr></thead>
+            <tbody>${linhas}</tbody>
+          </table></div>`
+        : '<div class="vazio">Nenhum veículo encontrado.</div>'
+    }
+  </main>`;
+
+  res.send(layout('Todos os veículos', body));
+});
+
+// ---------- Formulário: novo veículo manual ----------
+function formularioVeiculo({ titulo, acao, v, erro, ok }) {
+  v = v || {};
+  const fotos = Array.isArray(v.fotos) ? v.fotos : [];
+  const fotosHtml = fotos.length
+    ? `<div class="fotos">${fotos
+        .map(
+          (f, i) => `<div class="foto-item">
+            <img src="${f}" loading="lazy">
+            ${
+              v.id
+                ? `<form class="remover-foto-form" method="POST" action="/veiculos/${v.id}/remover-foto">
+                    <input type="hidden" name="idx" value="${i}">
+                    <button type="submit" title="Remover essa foto" onclick="return confirm('Remover essa foto?')">✕</button>
+                  </form>`
+                : ''
+            }
+          </div>`
+        )
+        .join('')}</div>`
+    : '';
+
+  return `<main>
+    <p><a class="voltar-link" href="/veiculos">&larr; Voltar para a lista</a></p>
+    <div class="card">
+      <h2>${titulo}</h2>
+      ${erro ? `<div class="erro">${escapeHtml(erro)}</div>` : ''}
+      ${ok ? `<div class="ok">${escapeHtml(ok)}</div>` : ''}
+      ${fotos.length ? `<p style="font-size:13px;color:#9aa0ad;">Fotos atuais:</p>${fotosHtml}` : ''}
+      <form method="POST" action="${acao}" enctype="multipart/form-data">
+        <div class="form-grid">
+          <div class="campo"><label>Marca *</label><input type="text" name="marca" value="${escapeHtml(v.marca)}" required></div>
+          <div class="campo"><label>Modelo *</label><input type="text" name="modelo" value="${escapeHtml(v.modelo)}" required></div>
+          <div class="campo"><label>Ano fabricação *</label><input type="number" name="ano_fabricacao" value="${v.ano_fabricacao || ''}" required></div>
+          <div class="campo"><label>Ano modelo</label><input type="number" name="ano_modelo" value="${v.ano_modelo || ''}" placeholder="(igual ao de fabricação se vazio)"></div>
+          <div class="campo"><label>Km</label><input type="number" name="km" value="${v.km || 0}"></div>
+          <div class="campo"><label>Cor</label><input type="text" name="cor" value="${escapeHtml(v.cor)}"></div>
+          <div class="campo"><label>Câmbio</label><select name="cambio">${selectOptions(CAMBIO_OPCOES, v.cambio || 'automatico')}</select></div>
+          <div class="campo"><label>Combustível</label><select name="combustivel">${selectOptions(COMBUSTIVEL_OPCOES, v.combustivel || 'flex')}</select></div>
+          <div class="campo"><label>Placa</label><input type="text" name="placa" value="${escapeHtml(v.placa)}"></div>
+          <div class="campo"><label>Fonte</label><input type="text" name="fonte" value="${escapeHtml(v.fonte || 'Cadastro manual')}"></div>
+        </div>
+
+        <div class="fipe-box">
+          <strong>Consulta FIPE</strong> — usa a marca, modelo e ano acima pra buscar o valor automaticamente (mesma lógica do cadastro automático).
+          <br><br>
+          <button type="button" onclick="buscarFipe()">Buscar valor na FIPE</button>
+          <div class="fipe-resultado" id="fipe-resultado"></div>
+        </div>
+
+        <div class="form-grid" style="margin-top:12px;">
+          <div class="campo"><label>Preço FIPE</label><input type="number" step="0.01" name="preco_fipe" id="preco_fipe" value="${v.preco_fipe || ''}"></div>
+          <div class="campo"><label>Preço de venda *</label><input type="number" step="0.01" name="preco" value="${v.preco || ''}" required></div>
+          <div class="campo"><label>Status</label><select name="status">${selectOptions(STATUS_OPCOES, v.status || 'disponivel', STATUS_LABEL)}</select></div>
+          <div class="campo" style="display:flex;align-items:flex-end;gap:16px;">
+            <label class="campo-check"><input type="checkbox" name="publicado" value="1" ${v.publicado ? 'checked' : ''}> Publicado no site</label>
+            <label class="campo-check"><input type="checkbox" name="destaque" value="1" ${v.destaque ? 'checked' : ''}> Destaque</label>
+            <label class="campo-check"><input type="checkbox" name="aceita_troca" value="1" ${v.aceita_troca ? 'checked' : ''}> Aceita troca</label>
+          </div>
+        </div>
+
+        <div class="campo full" style="margin-top:12px;">
+          <label>Descrição</label>
+          <textarea name="descricao">${escapeHtml(v.descricao)}</textarea>
+        </div>
+
+        <div class="campo full" style="margin-top:12px;">
+          <label>${fotos.length ? 'Adicionar mais fotos' : 'Fotos'}</label>
+          <input type="file" name="fotos" accept="image/*" multiple>
+        </div>
+
+        <div class="acoes-form">
+          <button type="submit">Salvar</button>
+          <a class="botao-secundario" href="/veiculos">Cancelar</a>
+        </div>
+      </form>
+    </div>
+
+    <script>
+      function buscarFipe() {
+        const marca = document.querySelector('[name=marca]').value;
+        const modelo = document.querySelector('[name=modelo]').value;
+        const ano = document.querySelector('[name=ano_fabricacao]').value;
+        const resultadoEl = document.getElementById('fipe-resultado');
+        if (!marca || !modelo) {
+          resultadoEl.textContent = 'Preencha marca e modelo antes de buscar.';
+          return;
+        }
+        resultadoEl.textContent = 'Buscando na FIPE...';
+        fetch('/api/fipe/buscar?marca=' + encodeURIComponent(marca) + '&modelo=' + encodeURIComponent(modelo) + '&ano=' + encodeURIComponent(ano || ''))
+          .then((r) => r.json())
+          .then((d) => {
+            if (!d.encontrado) {
+              resultadoEl.textContent = d.motivo || 'Não encontrado na FIPE.';
+              return;
+            }
+            document.getElementById('preco_fipe').value = d.valor || '';
+            resultadoEl.textContent = 'FIPE: ' + d.marcaNomeFipe + ' ' + d.modeloNomeFipe + ' (' + d.anoNomeFipe + ') — R$ ' + (d.valor ? d.valor.toLocaleString('pt-BR') : '?') + (d.codigoFipe ? ' — código ' + d.codigoFipe : '');
+          })
+          .catch(() => {
+            resultadoEl.textContent = 'Erro ao consultar a FIPE.';
+          });
+      }
+    </script>
+  </main>`;
+}
+
+app.get('/veiculos/novo', requireAuth, (req, res) => {
+  res.send(layout('Novo veículo', `${navHeader('/veiculos/novo')}${formularioVeiculo({ titulo: 'Cadastrar veículo manualmente', acao: '/veiculos/novo' })}`));
+});
+
+app.post('/veiculos/novo', requireAuth, upload.array('fotos', 20), async (req, res) => {
+  const b = req.body;
+  const erro = validarCamposVeiculo(b);
+  if (erro) {
+    return res.status(400).send(layout('Novo veículo', `${navHeader('/veiculos/novo')}${formularioVeiculo({ titulo: 'Cadastrar veículo manualmente', acao: '/veiculos/novo', v: b, erro })}`));
+  }
+
+  let fotos = [];
+  try {
+    fotos = await enviarFotos(req.files);
+  } catch (err) {
+    return res.status(500).send(layout('Novo veículo', `${navHeader('/veiculos/novo')}${formularioVeiculo({ titulo: 'Cadastrar veículo manualmente', acao: '/veiculos/novo', v: b, erro: err.message })}`));
+  }
+
+  const registro = montarRegistroVeiculo(b, fotos);
+
+  const { data: inserido, error } = await supabase.from('veiculos').insert(registro).select('id, codigo_seq').single();
+  if (error) {
+    return res.status(500).send(layout('Novo veículo', `${navHeader('/veiculos/novo')}${formularioVeiculo({ titulo: 'Cadastrar veículo manualmente', acao: '/veiculos/novo', v: b, erro: 'Erro ao salvar: ' + error.message })}`));
+  }
+
+  const codigo = 'A76-' + String(inserido.codigo_seq).padStart(4, '0');
+  await supabase.from('veiculos').update({ codigo }).eq('id', inserido.id);
+
+  res.redirect('/veiculos');
+});
+
+// ---------- Editar / excluir veículo existente ----------
+app.get('/veiculos/:id/editar', requireAuth, async (req, res) => {
+  const { data: v, error } = await supabase.from('veiculos').select('*').eq('id', req.params.id).single();
+  if (error || !v) {
+    return res.status(404).send(layout('Erro', '<main><p>Veículo não encontrado.</p><p><a href="/veiculos">Voltar</a></p></main>'));
+  }
+  res.send(layout('Editar veículo', `${navHeader('/veiculos')}${formularioVeiculo({ titulo: `Editar ${v.codigo || ''} — ${v.marca} ${v.modelo}`, acao: `/veiculos/${v.id}/editar`, v })}`));
+});
+
+app.post('/veiculos/:id/editar', requireAuth, upload.array('fotos', 20), async (req, res) => {
+  const { id } = req.params;
+  const b = req.body;
+  const erro = validarCamposVeiculo(b);
+
+  const { data: atual } = await supabase.from('veiculos').select('fotos, foto_capa, codigo').eq('id', id).single();
+  if (!atual) {
+    return res.status(404).send(layout('Erro', '<main><p>Veículo não encontrado.</p><p><a href="/veiculos">Voltar</a></p></main>'));
+  }
+
+  if (erro) {
+    return res.status(400).send(layout('Editar veículo', `${navHeader('/veiculos')}${formularioVeiculo({ titulo: `Editar ${atual.codigo || ''}`, acao: `/veiculos/${id}/editar`, v: { ...b, id, fotos: atual.fotos }, erro })}`));
+  }
+
+  let fotosNovas = [];
+  try {
+    fotosNovas = await enviarFotos(req.files);
+  } catch (err) {
+    return res.status(500).send(layout('Editar veículo', `${navHeader('/veiculos')}${formularioVeiculo({ titulo: `Editar ${atual.codigo || ''}`, acao: `/veiculos/${id}/editar`, v: { ...b, id, fotos: atual.fotos }, erro: err.message })}`));
+  }
+
+  const fotosExistentes = Array.isArray(atual.fotos) ? atual.fotos : [];
+  const fotos = [...fotosExistentes, ...fotosNovas];
+  const registro = montarRegistroVeiculo(b, fotos);
+  if (!registro.foto_capa) registro.foto_capa = atual.foto_capa || fotos[0] || null;
+
+  const { error: updateError } = await supabase.from('veiculos').update(registro).eq('id', id);
+  if (updateError) {
+    return res.status(500).send(layout('Editar veículo', `${navHeader('/veiculos')}${formularioVeiculo({ titulo: `Editar ${atual.codigo || ''}`, acao: `/veiculos/${id}/editar`, v: { ...b, id, fotos }, erro: 'Erro ao salvar: ' + updateError.message })}`));
+  }
+
+  res.redirect('/veiculos');
+});
+
+app.post('/veiculos/:id/remover-foto', requireAuth, async (req, res) => {
+  const { id } = req.params;
+  const idx = parseInt(req.body.idx, 10);
+
+  const { data: veiculo, error: fetchError } = await supabase.from('veiculos').select('fotos, foto_capa').eq('id', id).single();
+  if (fetchError || !veiculo) {
+    return res.redirect(`/veiculos/${id}/editar`);
+  }
+
+  const fotos = Array.isArray(veiculo.fotos) ? [...veiculo.fotos] : [];
+  if (Number.isNaN(idx) || idx < 0 || idx >= fotos.length) {
+    return res.redirect(`/veiculos/${id}/editar`);
+  }
+
+  const removida = fotos[idx];
+  fotos.splice(idx, 1);
+  const novaCapa = veiculo.foto_capa === removida ? fotos[0] || null : veiculo.foto_capa;
+
+  await supabase.from('veiculos').update({ fotos, foto_capa: novaCapa }).eq('id', id);
+  res.redirect(`/veiculos/${id}/editar`);
+});
+
+app.post('/veiculos/:id/excluir', requireAuth, async (req, res) => {
+  const { id } = req.params;
+  const { error } = await supabase.from('veiculos').delete().eq('id', id);
+  if (error) {
+    return res.status(500).send(layout('Erro', `<main><p>Erro ao excluir: ${error.message}</p><p><a href="/veiculos">Voltar</a></p></main>`));
+  }
+  res.redirect('/veiculos');
+});
+
+// ---------- Helpers de validação / montagem de registro ----------
+function validarCamposVeiculo(b) {
+  if (!b.marca || !String(b.marca).trim()) return 'Informe a marca.';
+  if (!b.modelo || !String(b.modelo).trim()) return 'Informe o modelo.';
+  if (!b.ano_fabricacao || Number.isNaN(parseInt(b.ano_fabricacao, 10))) return 'Informe o ano de fabricação.';
+  if (!b.preco || Number.isNaN(parseFloat(b.preco)) || parseFloat(b.preco) <= 0) return 'Informe um preço de venda válido.';
+  if (b.cambio && !CAMBIO_OPCOES.includes(b.cambio)) return 'Câmbio inválido.';
+  if (b.combustivel && !COMBUSTIVEL_OPCOES.includes(b.combustivel)) return 'Combustível inválido.';
+  if (b.status && !STATUS_OPCOES.includes(b.status)) return 'Status inválido.';
+  return null;
+}
+
+function montarRegistroVeiculo(b, fotos) {
+  const anoFab = parseInt(b.ano_fabricacao, 10);
+  const anoMod = b.ano_modelo && !Number.isNaN(parseInt(b.ano_modelo, 10)) ? parseInt(b.ano_modelo, 10) : anoFab;
+  const registro = {
+    marca: String(b.marca).trim(),
+    modelo: String(b.modelo).trim(),
+    ano_fabricacao: anoFab,
+    ano_modelo: anoMod,
+    km: b.km ? parseInt(String(b.km).replace(/[^0-9]/g, ''), 10) || 0 : 0,
+    cambio: CAMBIO_OPCOES.includes(b.cambio) ? b.cambio : 'automatico',
+    combustivel: COMBUSTIVEL_OPCOES.includes(b.combustivel) ? b.combustivel : 'flex',
+    cor: b.cor ? String(b.cor).trim() : null,
+    placa: b.placa ? String(b.placa).trim() : null,
+    preco: parseFloat(b.preco),
+    preco_fipe: b.preco_fipe ? parseFloat(b.preco_fipe) : null,
+    descricao: b.descricao || '',
+    status: STATUS_OPCOES.includes(b.status) ? b.status : 'disponivel',
+    publicado: b.publicado === '1',
+    destaque: b.destaque === '1',
+    aceita_troca: b.aceita_troca === '1',
+    fonte: b.fonte ? String(b.fonte).trim() : 'Cadastro manual',
+    tipo_anuncio: 'estoque',
+  };
+  if (fotos && fotos.length) {
+    registro.fotos = fotos;
+    registro.foto_capa = fotos[0];
+  }
+  return registro;
 }
 
 app.get('/health', (req, res) => res.json({ ok: true }));
