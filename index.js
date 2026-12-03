@@ -16,7 +16,7 @@ if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
 }
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
-  db: { schema: 'public' },
+  db: { schema: 'a76' },
 });
 
 const upload = multer({
@@ -620,13 +620,12 @@ app.post('/veiculos/novo', requireAuth, upload.array('fotos', 20), async (req, r
 
   const registro = montarRegistroVeiculo(b, fotos);
 
-  const { data: inserido, error } = await supabase.from('veiculos').insert(registro).select('id, codigo_seq').single();
+  const { error } = await supabase.from('veiculos').insert(registro).select('id, codigo_seq, codigo').single();
   if (error) {
     return res.status(500).send(layout('Novo veículo', `${navHeader('/veiculos/novo')}${formularioVeiculo({ titulo: 'Cadastrar veículo manualmente', acao: '/veiculos/novo', v: b, erro: 'Erro ao salvar: ' + error.message })}`));
   }
 
-  const codigo = 'A76-' + String(inserido.codigo_seq).padStart(4, '0');
-  await supabase.from('veiculos').update({ codigo }).eq('id', inserido.id);
+  // codigo agora é gerado automaticamente pelo banco (coluna gerada a partir de codigo_seq) — não precisa setar manualmente.
 
   res.redirect('/veiculos');
 });
