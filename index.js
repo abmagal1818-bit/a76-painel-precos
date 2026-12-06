@@ -11,6 +11,21 @@ const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
 const SUPABASE_BUCKET = process.env.SUPABASE_BUCKET || 'repasse-raw';
 
+// Webhook do n8n (self-host) que dispara imediatamente a publicacao de carros
+// aprovados no site/Instagram/Facebook, em vez de esperar o ciclo agendado de 30 min
+// do workflow "A76 Repasse - Publicar Aprovados". Mesma URL usada pelo bot do WhatsApp
+// (a76-repasse-agent/index.js). Se a chamada falhar por qualquer motivo, o ciclo de
+// 30 min continua existindo como rede de seguranca.
+const N8N_PUBLICAR_WEBHOOK_URL = process.env.N8N_PUBLICAR_WEBHOOK_URL
+  || 'https://a76-n8n-selfhost.onrender.com/webhook/a76-publicar-aprovados-instant';
+
+function dispararPublicacaoInstantanea(codigo) {
+  if (!N8N_PUBLICAR_WEBHOOK_URL) return;
+  fetch(N8N_PUBLICAR_WEBHOOK_URL, { method: 'POST' })
+    .then(() => console.log(`[Painel] Webhook instantaneo de publicacao disparado para ${codigo || '(sem codigo)'}.`))
+    .catch((e) => console.error(`[Painel] Falha ao disparar webhook instantaneo (vai cair no ciclo de 30 min mesmo assim):`, e.message));
+}
+
 if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) {
   console.error('[Painel] Faltam SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY nas env vars.');
 }
@@ -359,14 +374,18 @@ app.post('/aprovar/:id', requireAuth, async (req, res) => {
     return res.status(400).send(layout('Erro', '<main><p>Preço inválido.</p><p><a href="/">Voltar</a></p></main>'));
   }
 
-  const { error } = await supabase
+  const { data: veiculoAtualizado, error } = await supabase
     .from('veiculos')
     .update({ preco, status: 'aguardando_publicacao' })
-    .eq('id', id);
+    .eq('id', id)
+    .select('codigo')
+    .maybeSingle();
 
   if (error) {
     return res.status(500).send(layout('Erro', `<main><p>Erro ao salvar: ${error.message}</p><p><a href="/">Voltar</a></p></main>`));
   }
+
+  dispararPublicacaoInstantanea(veiculoAtualizado && veiculoAtualizado.codigo);
 
   res.redirect('/');
 });
@@ -546,7 +565,9 @@ function formularioVeiculo({ titulo, acao, v, erro, ok }) {
         <div class="form-grid" style="margin-top:12px;">
           <div class="campo"><label>Preço FIPE</label><input type="number" step="0.01" name="preco_fipe" id="preco_fipe" value="${v.preco_fipe || ''}"></div>
           <div class="campo"><label>Preço de venda *</label><input type="number" step="0.01" name="preco" value="${v.preco || ''}" required></div>
-          <div class="campo"><label>Status</label><select name="status">${selectOptions(STATUS_OPCOES, v.status || 'disponivel', STATUS_LABEL)}</select></div>
+          <div class="campo"><label>Status</label><select name="status">${selectOptions(STATUS_OPCOES, v.status || 'disponivel', STATUS_LABEL)}</select>
+            ${v.id ? '<div style="font-size:11px;color:#9aa0ad;margin-top:4px;">Se o status atual for "Em preparação" e você mudar direto pra Disponível/Publicado aqui, o sistema vai tratar isso como uma aprovação: a publicação no site e no Instagram/Facebook será disparada normalmente (equivalente a usar "Aprovar e publicar").</div>' : ''}
+          </div>
           <div class="campo" style="display:flex;align-items:flex-end;gap:16px;">
             <label class="campo-check"><input type="checkbox" name="publicado" value="1" ${v.publicado ? 'checked' : ''}> Publicado no site</label>
             <label class="campo-check"><input type="checkbox" name="destaque" value="1" ${v.destaque ? 'checked' : ''}> Destaque</label>
@@ -644,7 +665,7 @@ app.post('/veiculos/:id/editar', requireAuth, upload.array('fotos', 20), async (
   const b = req.body;
   const erro = validarCamposVeiculo(b);
 
-  const { data: atual } = await supabase.from('veiculos').select('fotos, foto_capa, codigo').eq('id', id).single();
+  const { data: atual } = await supabase.from('veiculos').select('fotos, foto_capa, codigo, status').eq('id', id).single();
   if (!atual) {
     return res.status(404).send(layout('Erro', '<main><p>Veículo não encontrado.</p><p><a href="/veiculos">Voltar</a></p></main>'));
   }
@@ -660,6 +681,18 @@ app.post('/veiculos/:id/editar', requireAuth, upload.array('fotos', 20), async (
     return res.status(500).send(layout('Editar veículo', `${navHeader('/veiculos')}${formularioVeiculo({ titulo: `Editar ${atual.codigo || ''}`, acao: `/veiculos/${id}/editar`, v: { ...b, id, fotos: atual.fotos }, erro: err.message })}`));
   }
 
+  // Se o veículo estava "em preparação" (ainda não passou pela aprovação/publicação) e o
+  // usuário, ao editar, mudou o status direto pra algo que implica estar no ar (disponível,
+  // publicado, aguardando_publicacao), tratamos isso como uma aprovação: forçamos a passagem
+  // por "aguardando_publicacao" e disparamos o mesmo webhook do botão "Aprovar e publicar".
+  // Sem isso, salvar via "Editar tudo" (por exemplo só pra corrigir a descrição) publicava o
+  // carro no site mas pulava silenciosamente a publicação no Instagram/Facebook.
+  let dispararPublicacaoAgora = false;
+  if (atual.status === 'preparacao' && b.status && b.status !== 'preparacao' && b.status !== 'descartado') {
+    b.status = 'aguardando_publicacao';
+    dispararPublicacaoAgora = true;
+  }
+
   const fotosExistentes = Array.isArray(atual.fotos) ? atual.fotos : [];
   const fotos = [...fotosExistentes, ...fotosNovas];
   const registro = montarRegistroVeiculo(b, fotos);
@@ -668,6 +701,10 @@ app.post('/veiculos/:id/editar', requireAuth, upload.array('fotos', 20), async (
   const { error: updateError } = await supabase.from('veiculos').update(registro).eq('id', id);
   if (updateError) {
     return res.status(500).send(layout('Editar veículo', `${navHeader('/veiculos')}${formularioVeiculo({ titulo: `Editar ${atual.codigo || ''}`, acao: `/veiculos/${id}/editar`, v: { ...b, id, fotos }, erro: 'Erro ao salvar: ' + updateError.message })}`));
+  }
+
+  if (dispararPublicacaoAgora) {
+    dispararPublicacaoInstantanea(atual.codigo);
   }
 
   res.redirect('/veiculos');
