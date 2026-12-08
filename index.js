@@ -648,6 +648,9 @@ app.post('/veiculos/novo', requireAuth, upload.array('fotos', 20), async (req, r
   }
 
   const registro = montarRegistroVeiculo(b, fotos);
+  if ((registro.publicado || ['disponivel', 'publicado', 'aguardando_publicacao'].includes(registro.status)) && (!Array.isArray(fotos) || !fotos.some(f => typeof f === 'string' && f.trim()) || !registro.foto_capa || !fotos.includes(registro.foto_capa))) {
+    return res.status(400).send('Publicação exige fotos e capa válidas.');
+  }
 
   const { error } = await supabase.from('veiculos').insert(registro).select('id, codigo_seq, codigo').single();
   if (error) {
@@ -706,6 +709,9 @@ app.post('/veiculos/:id/editar', requireAuth, upload.array('fotos', 20), async (
   const registro = montarRegistroVeiculo(b, fotos);
   if (b.tipo_anuncio === undefined) delete registro.tipo_anuncio;
   if (!registro.foto_capa) registro.foto_capa = atual.foto_capa || fotos[0] || null;
+  if ((registro.publicado || ['disponivel', 'publicado', 'aguardando_publicacao'].includes(registro.status)) && (!Array.isArray(fotos) || !fotos.some(f => typeof f === 'string' && f.trim()) || !registro.foto_capa || !fotos.includes(registro.foto_capa))) {
+    return res.status(400).send('Publicação exige fotos e capa válidas.');
+  }
 
   const { error: updateError } = await supabase.from('veiculos').update(registro).eq('id', id);
   if (updateError) {
