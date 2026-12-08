@@ -559,6 +559,7 @@ function formularioVeiculo({ titulo, acao, v, erro, ok }) {
           <div class="campo"><label>Câmbio</label><select name="cambio">${selectOptions(CAMBIO_OPCOES, v.cambio || 'automatico')}</select></div>
           <div class="campo"><label>Combustível</label><select name="combustivel">${selectOptions(COMBUSTIVEL_OPCOES, v.combustivel || 'flex')}</select></div>
           <div class="campo"><label>Placa</label><input type="text" name="placa" value="${escapeHtml(v.placa)}"></div>
+          <div class="campo"><label>Tipo de anúncio</label><select name="tipo_anuncio">${selectOptions(['estoque','repasse'], v.tipo_anuncio || 'estoque')}</select></div>
           <div class="campo"><label>Fonte</label><input type="text" name="fonte" value="${escapeHtml(v.fonte || 'Cadastro manual')}"></div>
         </div>
 
@@ -672,7 +673,7 @@ app.post('/veiculos/:id/editar', requireAuth, upload.array('fotos', 20), async (
   const b = req.body;
   const erro = validarCamposVeiculo(b);
 
-  const { data: atual } = await supabase.from('veiculos').select('fotos, foto_capa, codigo, status').eq('id', id).single();
+  const { data: atual } = await supabase.from('veiculos').select('fotos, foto_capa, codigo, status, tipo_anuncio').eq('id', id).single();
   if (!atual) {
     return res.status(404).send(layout('Erro', '<main><p>Veículo não encontrado.</p><p><a href="/veiculos">Voltar</a></p></main>'));
   }
@@ -703,6 +704,7 @@ app.post('/veiculos/:id/editar', requireAuth, upload.array('fotos', 20), async (
   const fotosExistentes = Array.isArray(atual.fotos) ? atual.fotos : [];
   const fotos = [...fotosExistentes, ...fotosNovas];
   const registro = montarRegistroVeiculo(b, fotos);
+  if (b.tipo_anuncio === undefined) delete registro.tipo_anuncio;
   if (!registro.foto_capa) registro.foto_capa = atual.foto_capa || fotos[0] || null;
 
   const { error: updateError } = await supabase.from('veiculos').update(registro).eq('id', id);
@@ -756,6 +758,7 @@ function validarCamposVeiculo(b) {
   if (!b.preco || Number.isNaN(parseFloat(b.preco)) || parseFloat(b.preco) <= 0) return 'Informe um preço de venda válido.';
   if (b.cambio && !CAMBIO_OPCOES.includes(b.cambio)) return 'Câmbio inválido.';
   if (b.combustivel && !COMBUSTIVEL_OPCOES.includes(b.combustivel)) return 'Combustível inválido.';
+  if (b.tipo_anuncio !== undefined && !['repasse','estoque'].includes(b.tipo_anuncio)) return 'Tipo de anúncio inválido.';
   if (b.status && !STATUS_OPCOES.includes(b.status)) return 'Status inválido.';
   return null;
 }
@@ -781,7 +784,7 @@ function montarRegistroVeiculo(b, fotos) {
     destaque: b.destaque === '1',
     aceita_troca: b.aceita_troca === '1',
     fonte: b.fonte ? String(b.fonte).trim() : 'Cadastro manual',
-    tipo_anuncio: 'estoque',
+    tipo_anuncio: b.tipo_anuncio ?? 'estoque',
   };
   if (fotos && fotos.length) {
     registro.fotos = fotos;
