@@ -21,7 +21,8 @@ const N8N_PUBLICAR_WEBHOOK_URL = process.env.N8N_PUBLICAR_WEBHOOK_URL
 
 function dispararPublicacaoInstantanea(codigo) {
   if (!N8N_PUBLICAR_WEBHOOK_URL) return;
-  fetch(N8N_PUBLICAR_WEBHOOK_URL, { method: 'POST' })
+  fetch(N8N_PUBLICAR_WEBHOOK_URL, { method: 'POST', signal: AbortSignal.timeout(15000) })
+    .then(response => { if (!response.ok) throw new Error(`HTTP ${response.status}`); })
     .then(() => console.log(`[Painel] Webhook instantaneo de publicacao disparado para ${codigo || '(sem codigo)'}.`))
     .catch((e) => console.error(`[Painel] Falha ao disparar webhook instantaneo (vai cair no ciclo de 30 min mesmo assim):`, e.message));
 }
@@ -374,10 +375,15 @@ app.post('/aprovar/:id', requireAuth, async (req, res) => {
     return res.status(400).send(layout('Erro', '<main><p>Preço inválido.</p><p><a href="/">Voltar</a></p></main>'));
   }
 
+  const { data: candidato, error: leituraErro } = await supabase.from('veiculos').select('status, fotos, foto_capa, publicado').eq('id', id).maybeSingle();
+  if (leituraErro) return res.status(500).send('Falha ao consultar veículo.');
+  if (!candidato || candidato.status !== 'preparacao' || candidato.publicado || !Array.isArray(candidato.fotos) || !candidato.fotos.some(f => typeof f === 'string' && f.trim()) || !candidato.foto_capa || !candidato.fotos.includes(candidato.foto_capa)) return res.status(409).send('Veículo não elegível para aprovação ou sem fotos válidas.');
   const { data: veiculoAtualizado, error } = await supabase
     .from('veiculos')
     .update({ preco, status: 'aguardando_publicacao' })
     .eq('id', id)
+    .eq('status', 'preparacao')
+    .eq('publicado', false)
     .select('codigo')
     .maybeSingle();
 
@@ -385,7 +391,8 @@ app.post('/aprovar/:id', requireAuth, async (req, res) => {
     return res.status(500).send(layout('Erro', `<main><p>Erro ao salvar: ${error.message}</p><p><a href="/">Voltar</a></p></main>`));
   }
 
-  dispararPublicacaoInstantanea(veiculoAtualizado && veiculoAtualizado.codigo);
+  if (!veiculoAtualizado) return res.status(409).send('Veículo alterado durante aprovação.');
+  dispararPublicacaoInstantanea(veiculoAtualizado.codigo);
 
   res.redirect('/');
 });
