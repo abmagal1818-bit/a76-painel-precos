@@ -51,7 +51,11 @@ app.use(
 );
 
 const CAMBIO_OPCOES = ['automatico', 'manual', 'semi-automatico', 'cvt'];
-const COMBUSTIVEL_OPCOES = ['flex', 'gasolina', 'diesel', 'eletrico', 'hibrido'];
+const COMBUSTIVEL_LABELS = { flex: 'Flex', gasolina: 'Gasolina', diesel: 'Diesel', eletrico: 'Elétrico', hibrido: 'Híbrido', etanol: 'Etanol / Álcool' };
+const COMBUSTIVEL_OPCOES = Object.keys(COMBUSTIVEL_LABELS);
+const CORES_CADASTRO = ['Amarelo', 'Azul', 'Bege', 'Branco', 'Bronze', 'Cinza', 'Dourado', 'Laranja', 'Marrom', 'Prata', 'Preto', 'Rosa', 'Roxo', 'Verde', 'Vermelho', 'Vinho'];
+const TIPOS_ANUNCIO = ['estoque', 'repasse'];
+const TIPO_LABELS = { estoque: 'Estoque', repasse: 'Repasse' };
 const STATUS_OPCOES = ['disponivel', 'preparacao', 'aguardando_publicacao', 'publicado', 'reservado', 'vendido', 'descartado'];
 
 const STATUS_LABEL = {
@@ -197,6 +201,91 @@ async function fipeFetch(url) {
   return resp.json();
 }
 
+const fipeCache = new Map();
+async function fipeCatalogo(path) {
+  const existing = fipeCache.get(path);
+  if (existing && Date.now() < existing.expires) return existing.promise;
+  const promise = fipeFetch(FIPE_BASE + path);
+  fipeCache.set(path, { promise, expires: Date.now() + 24 * 60 * 60000 });
+  if (fipeCache.size > 400) fipeCache.delete(fipeCache.keys().next().value);
+  try { return await promise; } catch (err) {
+    if (fipeCache.get(path)?.promise === promise) fipeCache.delete(path);
+    throw err;
+  }
+}
+
+function tipoCombustivelFipe(modelo, anoLabel) {
+  const m = normalizarFipeEspaco(modelo);
+  const a = normalizarFipeEspaco(anoLabel).replace(/^\d{4}\s*/, '');
+  if (/\bDIESEL\b/.test(a)) return 'diesel';
+  if (/\b(?:HIBRID[OA]|HYBRID|PHEV|MHEV|HEV)\b/.test(a + ' ' + m)) return 'hibrido';
+  if (/\b(?:ELETRIC[OA]|ELECTRIC)\b/.test(a + ' ' + m)) return 'eletrico';
+  if (/\b(?:ALCOOL|ETANOL)\b/.test(a)) return 'etanol';
+  if (/\b(?:FLEX|BICOMBUSTIVEL|BIFUEL|TOTALFLEX)\b/.test(m + ' ' + a)) return 'flex';
+  if (/\bGASOLINA\b/.test(a)) return 'gasolina';
+  if (/\bDIESEL\b/.test(m)) return 'diesel';
+  return null;
+}
+function faltouCombustivel(opcionais) {
+  const lista = Array.isArray(opcionais) ? opcionais : [];
+  return lista.some(o => /\bCONFIRMAR (?:O )?COMBUSTIVEL\b|\bCOMBUSTIVEL NAO INFORMAD[OA]\b/.test(normalizarFipeEspaco(o)));
+}
+function combustivelNoFormulario(v) {
+  if (!COMBUSTIVEL_OPCOES.includes(v.combustivel)) return '';
+  if (v.combustivel_confirmado === true) return v.combustivel;
+  if (faltouCombustivel(v.opcionais)) return '';
+  if (v.combustivel === 'flex' && !/\b(?:FLEX|BICOMBUSTIVEL|BIFUEL|TOTALFLEX)\b/.test(normalizarFipeEspaco([v.modelo,v.versao,v.descricao].filter(Boolean).join(' ')))) return '';
+  return v.combustivel;
+}
+function corCanonica(value) {
+  const raw = String(value ?? '').trim();
+  if (!raw) return '';
+  const norm = normalizarFipeEspaco(raw);
+  const aliases = { BRANCA: 'Branco', PRETA: 'Preto', VERMELHA: 'Vermelho', AMARELA: 'Amarelo', DOURADA: 'Dourado', ROXA: 'Roxo', ROSADA: 'Rosa', PRATEADA: 'Prata', PRATEADO: 'Prata', CASTANHO: 'Marrom', CASTANHA: 'Marrom' };
+  return aliases[norm] || CORES_CADASTRO.find(c => normalizarFipeEspaco(c) === norm) || raw;
+}
+async function fipeCombustiveis(marca, modelo, ano) {
+  const a = String(ano).trim();
+  const words = normalizarFipeEspaco(modelo).split(' ').filter(Boolean);
+  const brand = normalizarFipe(marca);
+  if (!brand || !words.length || !/^(?:19|20)\d{2}$/.test(a)) return { combustiveis: [], parcial: false };
+  const marcas = await fipeCatalogo('/marcas');
+  const m = marcas.find(x => normalizarFipe(x.nome) === brand);
+  if (!m) return { combustiveis: [], parcial: false };
+  const catalog = await fipeCatalogo('/marcas/' + m.codigo + '/modelos');
+  const entrada = words.join(' ');
+  const family = words[0].length === 1 && /^\d/.test(words[1] || '') ? words[0]+words[1] : words[0];
+  const candidates = (catalog.modelos || []).map(x => {
+    const t = normalizarFipeEspaco(x.nome).split(' ').filter(Boolean);
+    const norm = t.join(' ');
+    const sameFamily = t[0] === family || (t.length > 1 && t[0] + t[1] === family);
+    const score = norm === entrada ? 100 : (norm.startsWith(entrada + ' ') ? 25 : 0) + words.slice(1).filter(y => t.includes(y)).length;
+    return { ...x, sameFamily, score };
+  }).filter(x => x.sameFamily).sort((x,y)=>y.score-x.score);
+  const selected = candidates.slice(0, 10);
+  let parcial = candidates.length > selected.length;
+  const result = new Set();
+  for (let i=0; i<selected.length; i+=5) {
+    const batch = await Promise.allSettled(selected.slice(i,i+5).map(async mod => {
+      const anos = await fipeCatalogo('/marcas/' + m.codigo + '/modelos/' + mod.codigo + '/anos');
+      return (Array.isArray(anos) ? anos : []).filter(y => String(y.nome || '').split(/\s+/)[0] === a).map(y => tipoCombustivelFipe(mod.nome, y.nome)).filter(Boolean);
+    }));
+    for (const res of batch) {
+      if (res.status === 'fulfilled') res.value.forEach(t => result.add(t));
+      else parcial = true;
+    }
+  }
+  return { combustiveis: COMBUSTIVEL_OPCOES.filter(x => result.has(x)).map(value => ({ value, label: COMBUSTIVEL_LABELS[value] })), parcial };
+}
+
+app.get('/api/fipe/combustiveis', requireAuth, async (req, res) => {
+  const { marca, modelo, ano } = req.query;
+  if (typeof marca !== 'string' || typeof modelo !== 'string' || marca.length > 100 || modelo.length > 160 ||
+      typeof ano !== 'string' || !/^(?:19|20)\d{2}$/.test(ano)) return res.status(400).json({ combustiveis: [] });
+  try { res.json(await fipeCombustiveis(marca, modelo, ano)); }
+  catch (err) { console.error('[Painel] FIPE combustíveis:', err.message); res.status(502).json({ combustiveis: [] }); }
+});
+
 async function fipeBuscarValor(marca, modelo, ano) {
   const marcas = await fipeFetch(`${FIPE_BASE}/marcas`);
   const alvoMarca = normalizarFipe(marca);
@@ -219,7 +308,7 @@ async function fipeBuscarValor(marca, modelo, ano) {
   const anos = await fipeFetch(`${FIPE_BASE}/marcas/${marcaMatch.codigo}/modelos/${modeloMatch.codigo}/anos`);
   const anoAlvo = String(ano || '').split('/')[0].trim();
   let anoMatch = anos.find((a) => String(a.nome).startsWith(anoAlvo));
-  if (!anoMatch && anos.length) anoMatch = anos[0];
+  // Não usamos o primeiro ano como substituto de um ano-modelo não encontrado.
   if (!anoMatch) return { encontrado: false, motivo: 'Ano não encontrado na tabela FIPE.', marcaNomeFipe: marcaMatch.nome, modeloNomeFipe: modeloMatch.nome };
 
   const valor = await fipeFetch(`${FIPE_BASE}/marcas/${marcaMatch.codigo}/modelos/${modeloMatch.codigo}/anos/${anoMatch.codigo}`);
@@ -238,8 +327,8 @@ async function fipeBuscarValor(marca, modelo, ano) {
 
 app.get('/api/fipe/buscar', requireAuth, async (req, res) => {
   const { marca, modelo, ano } = req.query;
-  if (!marca || !modelo) {
-    return res.status(400).json({ encontrado: false, motivo: 'Informe marca e modelo.' });
+  if (!marca || !modelo || !/^(19|20)[0-9]{2}$/.test(String(ano || ''))) {
+    return res.status(400).json({ encontrado: false, motivo: 'Informe marca, modelo e ano-modelo.' });
   }
   try {
     const resultado = await fipeBuscarValor(marca, modelo, ano);
@@ -534,6 +623,11 @@ function formularioVeiculo({ titulo, acao, v, erro, ok }) {
         .join('')}</div>`
     : '';
 
+  const corEscolhida = corCanonica(v.cor);
+  const coresVisiveis = [...CORES_CADASTRO];
+  if (corEscolhida && !coresVisiveis.includes(corEscolhida)) coresVisiveis.push(corEscolhida);
+  const tipoEscolhido = TIPOS_ANUNCIO.includes(v.tipo_anuncio) ? v.tipo_anuncio : 'estoque';
+  const combustivelEscolhido = combustivelNoFormulario(v);
   return `<main>
     <p><a class="voltar-link" href="/veiculos">&larr; Voltar para a lista</a></p>
     <div class="card">
@@ -548,9 +642,10 @@ function formularioVeiculo({ titulo, acao, v, erro, ok }) {
           <div class="campo"><label>Ano fabricação *</label><input type="number" name="ano_fabricacao" value="${v.ano_fabricacao || ''}" required></div>
           <div class="campo"><label>Ano modelo</label><input type="number" name="ano_modelo" value="${v.ano_modelo || ''}" placeholder="(igual ao de fabricação se vazio)"></div>
           <div class="campo"><label>Km</label><input type="number" name="km" value="${v.km || 0}"></div>
-          <div class="campo"><label>Cor</label><input type="text" name="cor" value="${escapeHtml(v.cor)}"></div>
+          <div class="campo"><label for="cor">Cor</label><select id="cor" name="cor"><option value="">Não informada</option>${selectOptions(coresVisiveis, corEscolhida)}</select></div>
           <div class="campo"><label>Câmbio</label><select name="cambio">${selectOptions(CAMBIO_OPCOES, v.cambio || 'automatico')}</select></div>
-          <div class="campo"><label>Combustível</label><select name="combustivel">${selectOptions(COMBUSTIVEL_OPCOES, v.combustivel || 'flex')}</select></div>
+          <div class="campo"><label for="combustivel">Combustível</label><select id="combustivel" name="combustivel"><option value="">Não informado</option>${selectOptions(COMBUSTIVEL_OPCOES, combustivelEscolhido, COMBUSTIVEL_LABELS)}</select><div class="fipe-resultado" id="combustiveis-fipe" aria-live="polite">Informe marca, modelo e ano-modelo para sugestões da FIPE.</div></div>
+          <div class="campo"><label for="tipo_anuncio">Tipo de anúncio</label><select name="tipo_anuncio" id="tipo_anuncio">${selectOptions(TIPOS_ANUNCIO, tipoEscolhido, TIPO_LABELS)}</select></div>
           <div class="campo"><label>Placa</label><input type="text" name="placa" value="${escapeHtml(v.placa)}"></div>
           <div class="campo"><label>Fonte</label><input type="text" name="fonte" value="${escapeHtml(v.fonte || 'Cadastro manual')}"></div>
         </div>
@@ -593,13 +688,60 @@ function formularioVeiculo({ titulo, acao, v, erro, ok }) {
     </div>
 
     <script>
+      const camposFipe = ['marca','modelo','ano_modelo','ano_fabricacao'].map(n => document.querySelector('[name='+n+']'));
+      const comboCombustivel = document.getElementById('combustivel');
+      const avisoCombustiveis = document.getElementById('combustiveis-fipe');
+      const catalogoCombustiveis = ${JSON.stringify(COMBUSTIVEL_OPCOES.map(value=>({value,label:COMBUSTIVEL_LABELS[value]})))};
+      let ultimaConsulta = '', consultaAtual;
+      function anoParaFipe() { return camposFipe[2].value.trim() || camposFipe[3].value.trim(); }
+      function reexibirCombustiveis(sugestoes) {
+        const escolhido = comboCombustivel.value;
+        const candidatos = new Set(sugestoes.map(x=>x.value));
+        const primeiro = new Option('Não informado', '');
+        const grupos = [];
+        for (const [rotulo, valores] of [
+          ['Possíveis na FIPE', catalogoCombustiveis.filter(x=>candidatos.has(x.value))],
+          [candidatos.size ? 'Outros (seleção manual)' : 'Combustíveis', catalogoCombustiveis.filter(x=>!candidatos.has(x.value))]
+        ]) {
+          if (!valores.length) continue;
+          const grupo = document.createElement('optgroup'); grupo.label = rotulo;
+          valores.forEach(x=>grupo.appendChild(new Option(x.label,x.value)));
+          grupos.push(grupo);
+        }
+        comboCombustivel.replaceChildren(primeiro,...grupos);
+        comboCombustivel.value = escolhido;
+      }
+      async function consultarCombustiveis() {
+        const marca=camposFipe[0].value.trim(), modelo=camposFipe[1].value.trim(), ano=anoParaFipe();
+        const query = new URLSearchParams({marca,modelo,ano}).toString();
+        if (query === ultimaConsulta) return;
+        if (consultaAtual) consultaAtual.abort();
+        ultimaConsulta = query;
+        reexibirCombustiveis([]);
+        if (!marca || !modelo || !/^(19|20)[0-9]{2}$/.test(ano)) { avisoCombustiveis.textContent='Informe marca, modelo e ano-modelo para sugestões da FIPE.'; return; }
+        avisoCombustiveis.textContent = 'Buscando combustíveis na FIPE…';
+        const ctrl = new AbortController(); consultaAtual=ctrl;
+        try {
+          const r = await fetch('/api/fipe/combustiveis?' + query, {signal:ctrl.signal});
+          if (!r.ok) throw new Error('Consulta indisponível');
+          const d = await r.json();
+          if (ctrl.signal.aborted) return;
+          const sug = Array.isArray(d.combustiveis) ? d.combustiveis : [];
+          reexibirCombustiveis(sug);
+          avisoCombustiveis.textContent = sug.length ? ('Ano-modelo ' + ano + ': ' + sug.map(x=>x.label).join(', ') + (d.parcial ? ' (consulta parcial)' : '') + '. Escolha o combustível deste carro.') : 'Sem sugestão da FIPE para este modelo e ano. Se souber, escolha manualmente.';
+        } catch (err) {
+          if (!ctrl.signal.aborted) { ultimaConsulta=''; avisoCombustiveis.textContent='FIPE indisponível agora. A lista manual continua disponível.'; }
+        }
+      }
+      camposFipe.forEach(el=>el.addEventListener('change', consultarCombustiveis));
+      consultarCombustiveis();
       function buscarFipe() {
         const marca = document.querySelector('[name=marca]').value;
         const modelo = document.querySelector('[name=modelo]').value;
-        const ano = document.querySelector('[name=ano_fabricacao]').value;
+        const ano = anoParaFipe();
         const resultadoEl = document.getElementById('fipe-resultado');
-        if (!marca || !modelo) {
-          resultadoEl.textContent = 'Preencha marca e modelo antes de buscar.';
+        if (!marca || !modelo || !/^(19|20)[0-9]{2}$/.test(ano)) {
+          resultadoEl.textContent = 'Preencha marca, modelo e ano-modelo antes de buscar.';
           return;
         }
         resultadoEl.textContent = 'Buscando na FIPE...';
@@ -665,7 +807,7 @@ app.post('/veiculos/:id/editar', requireAuth, upload.array('fotos', 20), async (
   const b = req.body;
   const erro = validarCamposVeiculo(b);
 
-  const { data: atual } = await supabase.from('veiculos').select('fotos, foto_capa, codigo, status').eq('id', id).single();
+  const { data: atual } = await supabase.from('veiculos').select('fotos, foto_capa, codigo, status, opcionais, tipo_anuncio').eq('id', id).single();
   if (!atual) {
     return res.status(404).send(layout('Erro', '<main><p>Veículo não encontrado.</p><p><a href="/veiculos">Voltar</a></p></main>'));
   }
@@ -695,7 +837,7 @@ app.post('/veiculos/:id/editar', requireAuth, upload.array('fotos', 20), async (
 
   const fotosExistentes = Array.isArray(atual.fotos) ? atual.fotos : [];
   const fotos = [...fotosExistentes, ...fotosNovas];
-  const registro = montarRegistroVeiculo(b, fotos);
+  const registro = montarRegistroVeiculo(b, fotos, atual);
   if (!registro.foto_capa) registro.foto_capa = atual.foto_capa || fotos[0] || null;
 
   const { error: updateError } = await supabase.from('veiculos').update(registro).eq('id', id);
@@ -750,10 +892,12 @@ function validarCamposVeiculo(b) {
   if (b.cambio && !CAMBIO_OPCOES.includes(b.cambio)) return 'Câmbio inválido.';
   if (b.combustivel && !COMBUSTIVEL_OPCOES.includes(b.combustivel)) return 'Combustível inválido.';
   if (b.status && !STATUS_OPCOES.includes(b.status)) return 'Status inválido.';
+  if (b.tipo_anuncio && !TIPOS_ANUNCIO.includes(b.tipo_anuncio)) return 'Tipo de anúncio inválido.';
+  if (b.cor != null && (typeof b.cor !== 'string' || b.cor.length > 100)) return 'Cor inválida.';
   return null;
 }
 
-function montarRegistroVeiculo(b, fotos) {
+function montarRegistroVeiculo(b, fotos, atual) {
   const anoFab = parseInt(b.ano_fabricacao, 10);
   const anoMod = b.ano_modelo && !Number.isNaN(parseInt(b.ano_modelo, 10)) ? parseInt(b.ano_modelo, 10) : anoFab;
   const registro = {
@@ -763,8 +907,9 @@ function montarRegistroVeiculo(b, fotos) {
     ano_modelo: anoMod,
     km: b.km ? parseInt(String(b.km).replace(/[^0-9]/g, ''), 10) || 0 : 0,
     cambio: CAMBIO_OPCOES.includes(b.cambio) ? b.cambio : 'automatico',
-    combustivel: COMBUSTIVEL_OPCOES.includes(b.combustivel) ? b.combustivel : 'flex',
-    cor: b.cor ? String(b.cor).trim() : null,
+    combustivel: COMBUSTIVEL_OPCOES.includes(b.combustivel) ? b.combustivel : null,
+    combustivel_confirmado: COMBUSTIVEL_OPCOES.includes(b.combustivel),
+    cor: corCanonica(b.cor) || null,
     placa: b.placa ? String(b.placa).trim() : null,
     preco: parseFloat(b.preco),
     preco_fipe: b.preco_fipe ? parseFloat(b.preco_fipe) : null,
@@ -774,8 +919,11 @@ function montarRegistroVeiculo(b, fotos) {
     destaque: b.destaque === '1',
     aceita_troca: b.aceita_troca === '1',
     fonte: b.fonte ? String(b.fonte).trim() : 'Cadastro manual',
-    tipo_anuncio: 'estoque',
+    tipo_anuncio: TIPOS_ANUNCIO.includes(b.tipo_anuncio) ? b.tipo_anuncio : (atual?.tipo_anuncio || 'estoque'),
   };
+  if (registro.combustivel_confirmado && Array.isArray(atual?.opcionais)) {
+    registro.opcionais = atual.opcionais.filter(o => !faltouCombustivel([o]));
+  }
   if (fotos && fotos.length) {
     registro.fotos = fotos;
     registro.foto_capa = fotos[0];
