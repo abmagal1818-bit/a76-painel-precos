@@ -286,6 +286,142 @@ app.get('/api/fipe/combustiveis', requireAuth, async (req, res) => {
   catch (err) { console.error('[Painel] FIPE combustíveis:', err.message); res.status(502).json({ combustiveis: [] }); }
 });
 
+// ---------- FIPE: listas de marca e modelo do formulário ----------
+// Marca é gravada no mesmo padrão que o cadastro automático já usa:
+// "GM - Chevrolet" -> "CHEVROLET", "VW - VolksWagen" -> "VOLKSWAGEN", "Kia Motors" -> "KIA".
+function marcaParaSalvar(nomeFipe) {
+  return String(nomeFipe || '').replace(/^[A-Za-z]{2,4}\s+-\s+/, '').replace(/\s+Motors$/i, '').replace(/\s+/g, ' ').trim().toUpperCase();
+}
+// Modelo é gravado com o nome da FIPE em maiúsculas (mesmo padrão dos registros atuais).
+function modeloParaSalvar(nomeFipe) {
+  return String(nomeFipe || '').replace(/\s+/g, ' ').trim().toUpperCase();
+}
+// Tokens para comparar modelos: "1.8" vira "18" dos dois lados, para não virar "1" e "8".
+function tokensModelo(s) {
+  return String(s || '').toUpperCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+    .replace(/(\d)[.,](\d)/g, '$1$2').replace(/[^A-Z0-9]/g, ' ').split(' ').filter(Boolean);
+}
+
+async function fipeMarcasCadastro() {
+  const marcas = await fipeCatalogo('/marcas');
+  return (Array.isArray(marcas) ? marcas : [])
+    .map((m) => ({ codigo: String(m.codigo), nome: String(m.nome || ''), valor: marcaParaSalvar(m.nome) }))
+    .filter((m) => m.valor)
+    .sort((a, b) => a.valor.localeCompare(b.valor, 'pt-BR'));
+}
+
+function acharMarcaFipe(marcas, marca) {
+  const alvo = normalizarFipe(marca);
+  if (!alvo) return null;
+  return marcas.find((m) => normalizarFipe(m.valor) === alvo)
+    || marcas.find((m) => normalizarFipe(m.nome) === alvo)
+    || marcas.find((m) => normalizarFipe(m.nome).includes(alvo) || alvo.includes(normalizarFipe(m.valor)))
+    || null;
+}
+
+// Pontua os modelos da FIPE contra o texto do cadastro. Só entra quem é da mesma família
+// (primeira palavra, ex.: COROLLA, HB20, 320). Nome idêntico ganha sempre.
+function pontuarModelosFipe(modelos, modeloTexto, cambio) {
+  const palavras = tokensModelo(modeloTexto);
+  if (!palavras.length) return [];
+  const entrada = palavras.join(' ');
+  const familia = palavras[0].length === 1 && /^\d/.test(palavras[1] || '') ? palavras[0] + palavras[1] : palavras[0];
+  const resto = familia === palavras[0] ? palavras.slice(1) : palavras.slice(2);
+  // "320 IA" no anúncio = "320iA" na FIPE: primeira e segunda palavra juntas também valem como família.
+  const familiaJunta = familia === palavras[0] && palavras[1] ? palavras[0] + palavras[1] : null;
+  const cambioFipe = cambio === 'manual' ? 'MEC' : (cambio ? 'AUT' : null);
+  const pontuados = [];
+  for (const m of modelos) {
+    const t = tokensModelo(m.nome);
+    if (!t.length) continue;
+    const primeira = t.length > 1 && t[0] + t[1] === familia ? familia : t[0];
+    if (familiaJunta && primeira === familiaJunta) {
+      const acertosJ = 1 + palavras.slice(2).filter((p) => t.includes(p)).length;
+      pontuados.push({ m, pontos: acertosJ + 0.5 - (t.length - acertosJ) * 0.01 + (cambioFipe && t.includes(cambioFipe) ? 0.2 : 0), acertos: acertosJ });
+      continue;
+    }
+    const familiaExata = primeira === familia;
+    const familiaPrefixo = !familiaExata && familia.length >= 3 && primeira.startsWith(familia);
+    if (!familiaExata && !familiaPrefixo) continue;
+    if (t.join(' ') === entrada) { pontuados.push({ m, pontos: 1000, acertos: resto.length }); continue; }
+    const acertos = resto.filter((p) => t.includes(p)).length;
+    const sobra = t.length - 1 - acertos;
+    // Câmbio do cadastro só desempata versões iguais (ex.: Aut. x Mec.).
+    const bonusCambio = cambioFipe && t.includes(cambioFipe) ? 0.2 : 0;
+    pontuados.push({ m, pontos: acertos + (familiaExata ? 0.5 : 0) - sobra * 0.01 + bonusCambio, acertos });
+  }
+  return pontuados.sort((a, b) => b.pontos - a.pontos);
+}
+
+async function fipeModelosCadastro(marca, modeloTexto, ano, cambio) {
+  const marcas = await fipeMarcasCadastro();
+  const m = acharMarcaFipe(marcas, marca);
+  if (!m) return { marca: null, modelos: [], sugestoes: [], sugerido: null, parcial: false };
+  const catalogo = await fipeCatalogo('/marcas/' + m.codigo + '/modelos');
+  const modelos = (catalogo.modelos || [])
+    .map((x) => ({ codigo: String(x.codigo), nome: String(x.nome || ''), valor: modeloParaSalvar(x.nome) }))
+    .filter((x) => x.valor);
+  const vistos = new Set();
+  const unicos = modelos.filter((x) => (vistos.has(x.valor) ? false : vistos.add(x.valor)));
+  unicos.sort((a, b) => a.valor.localeCompare(b.valor, 'pt-BR'));
+
+  let parcial = false;
+  let candidatos = pontuarModelosFipe(unicos, modeloTexto, cambio).slice(0, 12);
+  const anoAlvo = String(ano || '').trim();
+  if (candidatos.length && /^(?:19|20)\d{2}$/.test(anoAlvo)) {
+    // Entre os melhores, prefere quem existe na FIPE para o ano-modelo do carro.
+    for (let i = 0; i < candidatos.length; i += 5) {
+      const lote = await Promise.allSettled(candidatos.slice(i, i + 5).map(async (c) => {
+        const anos = await fipeCatalogo('/marcas/' + m.codigo + '/modelos/' + c.m.codigo + '/anos');
+        return (Array.isArray(anos) ? anos : []).some((y) => String(y.nome || '').split(/\s+/)[0] === anoAlvo);
+      }));
+      lote.forEach((r, j) => {
+        const c = candidatos[i + j];
+        if (r.status === 'fulfilled') { c.temAno = r.value; if (r.value) c.pontos += 5; }
+        else parcial = true;
+      });
+    }
+    candidatos.sort((a, b) => b.pontos - a.pontos);
+  }
+  const melhor = candidatos[0];
+  const temDetalhe = tokensModelo(modeloTexto).length > 1;
+  const confiavel = melhor && (melhor.pontos >= 1000 || melhor.acertos >= 1 || !temDetalhe) && melhor.temAno !== false;
+  return {
+    marca: m,
+    modelos: unicos.map(({ codigo, nome, valor }) => ({ codigo, nome, valor })),
+    sugestoes: candidatos.slice(0, 8).map((c) => c.m.valor),
+    sugerido: confiavel ? melhor.m.valor : null,
+    parcial,
+  };
+}
+
+app.get('/api/fipe/marcas', requireAuth, async (req, res) => {
+  const marca = typeof req.query.marca === 'string' ? req.query.marca.slice(0, 100) : '';
+  try {
+    const marcas = await fipeMarcasCadastro();
+    const achada = marca ? acharMarcaFipe(marcas, marca) : null;
+    res.json({ marcas, selecionada: achada ? achada.valor : null });
+  } catch (err) {
+    console.error('[Painel] FIPE marcas:', err.message);
+    res.status(502).json({ marcas: [], selecionada: null });
+  }
+});
+
+app.get('/api/fipe/modelos', requireAuth, async (req, res) => {
+  const { marca, modelo, ano } = req.query;
+  const cambio = CAMBIO_OPCOES.includes(req.query.cambio) ? req.query.cambio : '';
+  if (typeof marca !== 'string' || !marca.trim() || marca.length > 100 ||
+      (modelo != null && (typeof modelo !== 'string' || modelo.length > 160)) ||
+      (ano != null && typeof ano !== 'string')) {
+    return res.status(400).json({ marca: null, modelos: [], sugestoes: [], sugerido: null });
+  }
+  try { res.json(await fipeModelosCadastro(marca, modelo || '', ano || '', cambio)); }
+  catch (err) {
+    console.error('[Painel] FIPE modelos:', err.message);
+    res.status(502).json({ marca: null, modelos: [], sugestoes: [], sugerido: null });
+  }
+});
+
 async function fipeBuscarValor(marca, modelo, ano) {
   const marcas = await fipeFetch(`${FIPE_BASE}/marcas`);
   const alvoMarca = normalizarFipe(marca);
@@ -296,13 +432,15 @@ async function fipeBuscarValor(marca, modelo, ano) {
   const modelosResp = await fipeFetch(`${FIPE_BASE}/marcas/${marcaMatch.codigo}/modelos`);
   const modelos = modelosResp.modelos || [];
   const alvoPalavras = normalizarFipeEspaco(modelo).split(' ').filter(Boolean);
+  // Modelo escolhido na lista da FIPE: usa o nome exato antes da pontuação por palavras.
+  const exato = modelos.find((m) => normalizarFipeEspaco(m.nome).split(' ').filter(Boolean).join(' ') === alvoPalavras.join(' '));
   const pontuado = modelos.map((m) => {
     const nomeNorm = normalizarFipeEspaco(m.nome);
     const pontos = alvoPalavras.filter((p) => nomeNorm.includes(p)).length;
     return { m, pontos };
   });
   pontuado.sort((a, b) => b.pontos - a.pontos);
-  const modeloMatch = pontuado[0] && pontuado[0].pontos > 0 ? pontuado[0].m : null;
+  const modeloMatch = exato || (pontuado[0] && pontuado[0].pontos > 0 ? pontuado[0].m : null);
   if (!modeloMatch) return { encontrado: false, motivo: 'Modelo não encontrado na tabela FIPE.', marcaNomeFipe: marcaMatch.nome };
 
   const anos = await fipeFetch(`${FIPE_BASE}/marcas/${marcaMatch.codigo}/modelos/${modeloMatch.codigo}/anos`);
@@ -355,6 +493,61 @@ async function enviarFotos(files) {
     urls.push(data.publicUrl);
   }
   return urls;
+}
+
+// ---------- Tratamento das fotos (borrar placa e identificação de loja) ----------
+// Usa o mesmo serviço que o fluxo "Aprovar e publicar" do n8n já usa. Se o serviço falhar
+// ou não tratar todas as fotos, quem chama manda o carro para "aguardando_publicacao"
+// (fora do site) e o n8n tenta de novo antes de publicar. Foto crua nunca vai ao ar.
+const BLUR_SERVICE_URL = process.env.BLUR_SERVICE_URL || 'https://a76-blur-service.onrender.com/process-batch';
+const STATUS_NO_AR = ['disponivel', 'publicado', 'reservado'];
+
+async function tratarFotos(urls) {
+  const lista = [...new Set((urls || []).filter(Boolean))];
+  if (!lista.length) return { ok: true, mapa: new Map() };
+  try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 150000);
+    const r = await fetch(BLUR_SERVICE_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageUrls: lista }),
+      signal: ctrl.signal,
+    });
+    clearTimeout(timer);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    const mapa = new Map((Array.isArray(d.results) ? d.results : [])
+      .filter((x) => x && x.ok && x.treatedUrl)
+      .map((x) => [x.originalUrl, x.treatedUrl]));
+    const ok = d.ok !== false && lista.every((u) => mapa.has(u));
+    if (!ok) console.error(`[Painel] Tratamento incompleto: ${mapa.size}/${lista.length} fotos tratadas`);
+    return { ok, mapa };
+  } catch (err) {
+    console.error('[Painel] Falha no serviço de tratamento de fotos:', err.message);
+    return { ok: false, mapa: new Map() };
+  }
+}
+
+// Aplica o tratamento ao registro. Se tudo deu certo, troca as URLs e marca fotos_tratadas.
+// Se não, tira o carro do ar e deixa para o n8n tratar antes de publicar.
+// Devolve true quando o carro foi mandado para a fila do n8n.
+async function aplicarTratamento(registro, paraTratar, jaTratadas) {
+  const { ok, mapa } = await tratarFotos(paraTratar);
+  if (ok) {
+    const troca = (u) => mapa.get(u) || u;
+    if (Array.isArray(registro.fotos)) registro.fotos = registro.fotos.map(troca);
+    if (registro.foto_capa) registro.foto_capa = troca(registro.foto_capa);
+    registro.fotos_tratadas = jaTratadas || paraTratar.length > 0 ? true : registro.fotos_tratadas;
+    return false;
+  }
+  registro.fotos_tratadas = false;
+  if (STATUS_NO_AR.includes(registro.status) || registro.publicado) {
+    registro.status = 'aguardando_publicacao';
+    registro.publicado = false;
+    return true;
+  }
+  return false;
 }
 
 // ---------- Login ----------
@@ -637,8 +830,8 @@ function formularioVeiculo({ titulo, acao, v, erro, ok }) {
       ${fotos.length ? `<p style="font-size:13px;color:#9aa0ad;">Fotos atuais:</p>${fotosHtml}` : ''}
       <form method="POST" action="${acao}" enctype="multipart/form-data">
         <div class="form-grid">
-          <div class="campo"><label>Marca *</label><input type="text" name="marca" value="${escapeHtml(v.marca)}" required></div>
-          <div class="campo"><label>Modelo *</label><input type="text" name="modelo" value="${escapeHtml(v.modelo)}" required></div>
+          <div class="campo"><label for="marca">Marca *</label><select id="marca" name="marca" required><option value="">Selecione</option>${v.marca ? `<option value="${escapeHtml(v.marca)}" selected>${escapeHtml(v.marca)}</option>` : ''}</select><div class="fipe-resultado" id="marca-fipe" aria-live="polite"></div></div>
+          <div class="campo"><label for="modelo">Modelo *</label><select id="modelo" name="modelo" required><option value="">${v.marca ? 'Selecione' : 'Selecione a marca primeiro'}</option>${v.modelo ? `<option value="${escapeHtml(v.modelo)}" selected>${escapeHtml(v.modelo)}</option>` : ''}</select><div class="fipe-resultado" id="modelo-fipe" aria-live="polite"></div></div>
           <div class="campo"><label>Ano fabricação *</label><input type="number" name="ano_fabricacao" value="${v.ano_fabricacao || ''}" required></div>
           <div class="campo"><label>Ano modelo</label><input type="number" name="ano_modelo" value="${v.ano_modelo || ''}" placeholder="(igual ao de fabricação se vazio)"></div>
           <div class="campo"><label>Km</label><input type="number" name="km" value="${v.km || 0}"></div>
@@ -735,6 +928,100 @@ function formularioVeiculo({ titulo, acao, v, erro, ok }) {
       }
       camposFipe.forEach(el=>el.addEventListener('change', consultarCombustiveis));
       consultarCombustiveis();
+
+      // ---------- Marca e modelo: opções da FIPE, já pré-selecionadas ----------
+      let comboMarca = document.getElementById('marca');
+      let comboModelo = document.getElementById('modelo');
+      const avisoMarca = document.getElementById('marca-fipe');
+      const avisoModelo = document.getElementById('modelo-fipe');
+      let consultaModelos;
+      function grupoOpcoes(rotulo, itens) {
+        const g = document.createElement('optgroup'); g.label = rotulo;
+        itens.forEach(x => g.appendChild(new Option(x.texto, x.valor)));
+        return g;
+      }
+      function virarTexto(combo, aviso, msg, valor) {
+        // FIPE fora do ar: o campo volta a ser de digitar, para o cadastro não travar.
+        if (combo.tagName !== 'SELECT') return combo;
+        const input = document.createElement('input');
+        input.type = 'text'; input.name = combo.name; input.id = combo.id; input.required = true;
+        input.value = valor != null ? valor : combo.value;
+        input.addEventListener('change', consultarCombustiveis);
+        const i = camposFipe.indexOf(combo); if (i >= 0) camposFipe[i] = input;
+        combo.replaceWith(input);
+        aviso.textContent = msg;
+        return input;
+      }
+      async function carregarModelos(modeloAtual) {
+        if (comboModelo.tagName !== 'SELECT') return;
+        const marca = comboMarca.value.trim();
+        if (consultaModelos) consultaModelos.abort();
+        if (!marca) {
+          comboModelo.replaceChildren(new Option('Selecione a marca primeiro', ''));
+          avisoModelo.textContent = '';
+          consultarCombustiveis();
+          return;
+        }
+        avisoModelo.textContent = 'Carregando modelos da FIPE…';
+        const ctrl = new AbortController(); consultaModelos = ctrl;
+        try {
+          const cambioEl = document.querySelector('[name=cambio]');
+          const query = new URLSearchParams({ marca: marca, modelo: modeloAtual || '', ano: anoParaFipe(), cambio: cambioEl ? cambioEl.value : '' }).toString();
+          const r = await fetch('/api/fipe/modelos?' + query, { signal: ctrl.signal });
+          if (!r.ok) throw new Error('Consulta indisponível');
+          const d = await r.json();
+          if (ctrl.signal.aborted) return;
+          const modelos = Array.isArray(d.modelos) ? d.modelos : [];
+          const valores = new Set(modelos.map(x => x.valor));
+          const porValor = new Map(modelos.map(x => [x.valor, x]));
+          const sugestoes = (Array.isArray(d.sugestoes) ? d.sugestoes : []).filter(x => valores.has(x));
+          const setSug = new Set(sugestoes);
+          const filhos = [new Option(modelos.length ? 'Selecione' : 'Nenhum modelo da FIPE para esta marca', '')];
+          if (modeloAtual && !valores.has(modeloAtual)) filhos.push(grupoOpcoes('Como está no cadastro', [{ texto: modeloAtual, valor: modeloAtual }]));
+          if (sugestoes.length) filhos.push(grupoOpcoes('Sugestões da FIPE', sugestoes.map(x => ({ texto: porValor.get(x).nome, valor: x }))));
+          const resto = modelos.filter(x => !setSug.has(x.valor));
+          if (resto.length) filhos.push(grupoOpcoes(sugestoes.length ? 'Todos os modelos da FIPE' : 'Modelos da FIPE', resto.map(x => ({ texto: x.nome, valor: x.valor }))));
+          comboModelo.replaceChildren(...filhos);
+          comboModelo.value = d.sugerido && valores.has(d.sugerido) ? d.sugerido : (modeloAtual || '');
+          if (!modelos.length) avisoModelo.textContent = 'A FIPE não trouxe modelos para esta marca.';
+          else if (d.sugerido && modeloAtual && d.sugerido !== modeloAtual) avisoModelo.textContent = 'Pré-selecionado pela FIPE. No cadastro estava: ' + modeloAtual + '.';
+          else if (d.sugerido) avisoModelo.textContent = 'Modelo da FIPE pré-selecionado. Confira a versão.';
+          else if (modeloAtual) avisoModelo.textContent = 'Não achei este modelo na FIPE com segurança. Ficou como está; escolha na lista se quiser trocar.';
+          else avisoModelo.textContent = modelos.length + ' modelos na FIPE para esta marca.';
+        } catch (err) {
+          if (ctrl.signal.aborted) return;
+          comboModelo = virarTexto(comboModelo, avisoModelo, 'FIPE indisponível agora. Digite o modelo.', modeloAtual || '');
+        }
+        consultarCombustiveis();
+      }
+      async function carregarMarcas() {
+        const marcaAtual = comboMarca.value.trim();
+        avisoMarca.textContent = 'Carregando marcas da FIPE…';
+        try {
+          const r = await fetch('/api/fipe/marcas?' + new URLSearchParams({ marca: marcaAtual }).toString());
+          if (!r.ok) throw new Error('Consulta indisponível');
+          const d = await r.json();
+          const marcas = Array.isArray(d.marcas) ? d.marcas : [];
+          if (!marcas.length) throw new Error('Lista vazia');
+          const valores = new Set(marcas.map(x => x.valor));
+          const filhos = [new Option('Selecione', '')];
+          if (marcaAtual && !d.selecionada && !valores.has(marcaAtual)) filhos.push(grupoOpcoes('Como está no cadastro', [{ texto: marcaAtual, valor: marcaAtual }]));
+          filhos.push(grupoOpcoes('Marcas da FIPE', marcas.map(x => ({ texto: x.nome, valor: x.valor }))));
+          comboMarca.replaceChildren(...filhos);
+          comboMarca.value = d.selecionada || marcaAtual || '';
+          if (d.selecionada && marcaAtual && d.selecionada !== marcaAtual) avisoMarca.textContent = 'Pré-selecionada pela FIPE. No cadastro estava: ' + marcaAtual + '.';
+          else if (marcaAtual && !d.selecionada) avisoMarca.textContent = 'Marca não encontrada na FIPE. Ficou como está.';
+          else avisoMarca.textContent = '';
+        } catch (err) {
+          comboMarca = virarTexto(comboMarca, avisoMarca, 'FIPE indisponível agora. Digite a marca.', marcaAtual);
+          comboModelo = virarTexto(comboModelo, avisoModelo, 'FIPE indisponível agora. Digite o modelo.');
+          consultarCombustiveis();
+          return;
+        }
+        comboMarca.addEventListener('change', () => carregarModelos(''));
+        await carregarModelos(comboModelo.value.trim());
+      }
+      carregarMarcas();
       function buscarFipe() {
         const marca = document.querySelector('[name=marca]').value;
         const modelo = document.querySelector('[name=modelo]').value;
@@ -782,13 +1069,20 @@ app.post('/veiculos/novo', requireAuth, upload.array('fotos', 20), async (req, r
   }
 
   const registro = montarRegistroVeiculo(b, fotos);
+  registro.fotos_tratadas = false;
+  let mandarParaFila = false;
+  if (fotos.length) {
+    mandarParaFila = await aplicarTratamento(registro, fotos, false);
+  }
 
-  const { error } = await supabase.from('veiculos').insert(registro).select('id, codigo_seq, codigo').single();
+  const { data: criado, error } = await supabase.from('veiculos').insert(registro).select('id, codigo_seq, codigo').single();
   if (error) {
     return res.status(500).send(layout('Novo veículo', `${navHeader('/veiculos/novo')}${formularioVeiculo({ titulo: 'Cadastrar veículo manualmente', acao: '/veiculos/novo', v: b, erro: 'Erro ao salvar: ' + error.message })}`));
   }
 
   // codigo agora é gerado automaticamente pelo banco (coluna gerada a partir de codigo_seq) — não precisa setar manualmente.
+
+  if (mandarParaFila) dispararPublicacaoInstantanea(criado?.codigo);
 
   res.redirect('/veiculos');
 });
@@ -807,7 +1101,7 @@ app.post('/veiculos/:id/editar', requireAuth, upload.array('fotos', 20), async (
   const b = req.body;
   const erro = validarCamposVeiculo(b);
 
-  const { data: atual } = await supabase.from('veiculos').select('fotos, foto_capa, codigo, status, opcionais, tipo_anuncio').eq('id', id).single();
+  const { data: atual } = await supabase.from('veiculos').select('fotos, foto_capa, codigo, status, opcionais, tipo_anuncio, fotos_tratadas').eq('id', id).single();
   if (!atual) {
     return res.status(404).send(layout('Erro', '<main><p>Veículo não encontrado.</p><p><a href="/veiculos">Voltar</a></p></main>'));
   }
@@ -839,6 +1133,26 @@ app.post('/veiculos/:id/editar', requireAuth, upload.array('fotos', 20), async (
   const fotos = [...fotosExistentes, ...fotosNovas];
   const registro = montarRegistroVeiculo(b, fotos, atual);
   if (!registro.foto_capa) registro.foto_capa = atual.foto_capa || fotos[0] || null;
+
+  // Trata as fotos novas. Se o carro ainda tinha fotos sem tratamento e vai ficar no ar,
+  // trata todas. Carro em preparação ou indo para "aguardando_publicacao" fica com o n8n.
+  const jaTratadas = atual.fotos_tratadas === true;
+  const vaiFicarNoAr = STATUS_NO_AR.includes(registro.status) || registro.publicado;
+  let paraTratar = [];
+  if (registro.status !== 'aguardando_publicacao' && registro.status !== 'preparacao') {
+    if (fotosNovas.length) paraTratar = jaTratadas ? fotosNovas : fotos;
+    else if (!jaTratadas && vaiFicarNoAr && fotos.length) paraTratar = fotos;
+  }
+  if (paraTratar.length) {
+    if (await aplicarTratamento(registro, paraTratar, jaTratadas)) dispararPublicacaoAgora = true;
+  } else if (fotosNovas.length) {
+    registro.fotos_tratadas = false;
+  }
+  // Na fila do n8n o carro fica fora do site até as fotos serem tratadas; o n8n volta a
+  // marcar "publicado" quando terminar.
+  if (registro.status === 'aguardando_publicacao' && !(jaTratadas && !fotosNovas.length)) {
+    registro.publicado = false;
+  }
 
   const { error: updateError } = await supabase.from('veiculos').update(registro).eq('id', id);
   if (updateError) {
