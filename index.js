@@ -732,21 +732,53 @@ app.post('/remover-foto/:id', requireAuth, async (req, res) => {
 });
 
 // ---------- Página 2: lista completa de veículos (administração) ----------
+// ---------- Busca por código do anúncio ou nome do carro ----------
+function normalizarBusca(txt) {
+  return String(txt || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+function textoBuscaVeiculo(v) {
+  return normalizarBusca(
+    [v.codigo, v.marca, v.modelo, v.versao, v.placa, v.ano_modelo, v.ano_fabricacao, v.cor].filter(Boolean).join(' ')
+  );
+}
+
+function veiculoCombinaBusca(v, busca) {
+  const termos = normalizarBusca(busca).split(/\s+/).filter(Boolean);
+  if (termos.length === 0) return true;
+  const texto = textoBuscaVeiculo(v);
+  const textoCompacto = texto.replace(/[^a-z0-9]/g, '');
+  return termos.every((t) => {
+    if (texto.includes(t)) return true;
+    const compacto = t.replace(/[^a-z0-9]/g, '');
+    return compacto.length > 0 && textoCompacto.includes(compacto);
+  });
+}
+
 app.get('/veiculos', requireAuth, async (req, res) => {
   const filtroStatus = req.query.status || '';
+  const busca = String(req.query.q || '').trim();
   let query = supabase.from('veiculos').select('*').order('criado_em', { ascending: false });
   if (filtroStatus) query = query.eq('status', filtroStatus);
 
-  const { data, error } = await query;
+  const { data: dataTodos, error } = await query;
   if (error) {
     return res.status(500).send(layout('Erro', `<main><p>Erro ao buscar veículos: ${error.message}</p></main>`));
   }
+  const data = (dataTodos || []).filter((v) => veiculoCombinaBusca(v, busca));
 
   const filtros = ['', ...STATUS_OPCOES]
     .map((s) => {
       const label = s === '' ? 'Todos' : STATUS_LABEL[s] || s;
       const ativo = filtroStatus === s ? ' ativo' : '';
-      return `<a class="botao-secundario${ativo}" style="padding:6px 12px;font-size:12px;" href="/veiculos${s ? '?status=' + s : ''}">${label}</a>`;
+      const params = new URLSearchParams();
+      if (s) params.set('status', s);
+      if (busca) params.set('q', busca);
+      const qs = params.toString();
+      return `<a class="botao-secundario${ativo}" style="padding:6px 12px;font-size:12px;" href="/veiculos${qs ? '?' + qs : ''}">${label}</a>`;
     })
     .join(' ');
 
@@ -756,7 +788,7 @@ app.get('/veiculos', requireAuth, async (req, res) => {
       const thumb = capa ? `<img class="thumb" src="${capa}" loading="lazy">` : '<div class="thumb" style="background:#10131a;border-radius:4px;width:70px;height:50px;"></div>';
       const anoTxt = v.ano_fabricacao ? `${v.ano_fabricacao}/${v.ano_modelo || v.ano_fabricacao}` : '-';
       const badgeClasse = v.status === 'publicado' || v.publicado ? 'publicado' : v.status === 'descartado' ? 'descartado' : '';
-      return `<tr>
+      return `<tr data-busca="${escapeHtml(textoBuscaVeiculo(v))}">
         <td>${thumb}</td>
         <td><span class="codigo">${escapeHtml(v.codigo || '-')}</span></td>
         <td>${escapeHtml(v.marca || '')} ${escapeHtml(v.modelo || '')}</td>
@@ -778,18 +810,55 @@ app.get('/veiculos', requireAuth, async (req, res) => {
   const body = `${navHeader('/veiculos')}
   <main>
     <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
-      <h2 style="font-size:15px;color:#9aa0ad;font-weight:500;margin:0;">Todos os veículos (${(data || []).length})</h2>
+      <h2 style="font-size:15px;color:#9aa0ad;font-weight:500;margin:0;">${busca ? 'Veículos encontrados' : 'Todos os veículos'} (<span id="contagem-veiculos">${(data || []).length}</span>${busca ? ' de ' + (dataTodos || []).length : ''})</h2>
       <div>${filtros}</div>
     </div>
+    <form method="GET" action="/veiculos" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px;">
+      ${filtroStatus ? `<input type="hidden" name="status" value="${escapeHtml(filtroStatus)}">` : ''}
+      <input type="search" id="busca-veiculos" name="q" value="${escapeHtml(busca)}" placeholder="Buscar pelo código do anúncio (ex: 0319) ou pelo nome do carro" autocomplete="off" style="flex:1;min-width:240px;padding:10px 12px;border-radius:6px;border:1px solid #4a505c;background:#10131a;color:#fff;font-size:14px;">
+      <button type="submit" class="botao-secundario">Buscar</button>
+      ${busca ? `<a class="botao-secundario" href="/veiculos${filtroStatus ? '?status=' + encodeURIComponent(filtroStatus) : ''}">Limpar</a>` : ''}
+    </form>
     ${
       (data || []).length
         ? `<div class="card" style="padding:0;overflow-x:auto;"><table class="lista">
             <thead><tr><th></th><th>Código</th><th>Carro</th><th>Ano</th><th>Preço</th><th>Status</th><th></th></tr></thead>
             <tbody>${linhas}</tbody>
-          </table></div>`
-        : '<div class="vazio">Nenhum veículo encontrado.</div>'
+          </table></div>
+          <div class="vazio" id="busca-vazia" style="display:none;">Nenhum veículo encontrado.</div>`
+        : `<div class="vazio">${busca ? 'Nenhum veículo encontrado para "' + escapeHtml(busca) + '".' : 'Nenhum veículo encontrado.'}</div>`
     }
-  </main>`;
+  </main>
+  <script>
+    (function () {
+      var campo = document.getElementById('busca-veiculos');
+      if (!campo) return;
+      function normalizar(t) {
+        return String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+      }
+      function filtrar() {
+        var termos = normalizar(campo.value).split(/\s+/).filter(Boolean);
+        var linhas = document.querySelectorAll('table.lista tbody tr');
+        var visiveis = 0;
+        linhas.forEach(function (tr) {
+          var texto = tr.getAttribute('data-busca') || '';
+          var compacto = texto.replace(/[^a-z0-9]/g, '');
+          var ok = termos.every(function (t) {
+            if (texto.indexOf(t) !== -1) return true;
+            var c = t.replace(/[^a-z0-9]/g, '');
+            return c.length > 0 && compacto.indexOf(c) !== -1;
+          });
+          tr.style.display = ok ? '' : 'none';
+          if (ok) visiveis++;
+        });
+        var cont = document.getElementById('contagem-veiculos');
+        if (cont && linhas.length) cont.textContent = visiveis;
+        var vazio = document.getElementById('busca-vazia');
+        if (vazio) vazio.style.display = linhas.length && visiveis === 0 ? '' : 'none';
+      }
+      campo.addEventListener('input', filtrar);
+    })();
+  </script>`;
 
   res.send(layout('Todos os veículos', body));
 });
