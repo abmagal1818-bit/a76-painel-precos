@@ -237,6 +237,19 @@ function combustivelNoFormulario(v) {
   if (v.combustivel === 'flex' && !/\b(?:FLEX|BICOMBUSTIVEL|BIFUEL|TOTALFLEX)\b/.test(normalizarFipeEspaco([v.modelo,v.versao,v.descricao].filter(Boolean).join(' ')))) return '';
   return v.combustivel;
 }
+// 17/12: cambio vazio fica vazio (nao vira 'automatico'); com nota CONFIRMAR CAMBIO o valor gravado e provisorio
+function faltouCambio(opcionais) {
+  const lista = Array.isArray(opcionais) ? opcionais : [];
+  return lista.some(o => /\bCONFIRMAR (?:O )?CAMBIO\b/.test(normalizarFipeEspaco(o)));
+}
+function notaCambio(o) {
+  return /\bCONFIRMAR (?:O )?CAMBIO\b|\bCAMBIO DEDUZIDO\b/.test(normalizarFipeEspaco(o));
+}
+function cambioNoFormulario(v) {
+  if (!CAMBIO_OPCOES.includes(v.cambio)) return '';
+  if (faltouCambio(v.opcionais)) return '';
+  return v.cambio;
+}
 function corCanonica(value) {
   const raw = String(value ?? '').trim();
   if (!raw) return '';
@@ -905,7 +918,7 @@ function formularioVeiculo({ titulo, acao, v, erro, ok }) {
           <div class="campo"><label>Ano modelo</label><input type="number" name="ano_modelo" value="${v.ano_modelo || ''}" placeholder="(igual ao de fabricação se vazio)"></div>
           <div class="campo"><label>Km</label><input type="number" name="km" value="${v.km || 0}"></div>
           <div class="campo"><label for="cor">Cor</label><select id="cor" name="cor"><option value="">Não informada</option>${selectOptions(coresVisiveis, corEscolhida)}</select></div>
-          <div class="campo"><label>Câmbio</label><select name="cambio">${selectOptions(CAMBIO_OPCOES, v.cambio || 'automatico')}</select></div>
+          <div class="campo"><label>Câmbio</label><select name="cambio"><option value="">Não informado</option>${selectOptions(CAMBIO_OPCOES, cambioNoFormulario(v))}</select></div>
           <div class="campo"><label for="combustivel">Combustível</label><select id="combustivel" name="combustivel"><option value="">Não informado</option>${selectOptions(COMBUSTIVEL_OPCOES, combustivelEscolhido, COMBUSTIVEL_LABELS)}</select><div class="fipe-resultado" id="combustiveis-fipe" aria-live="polite">Informe marca, modelo e ano-modelo para sugestões da FIPE.</div></div>
           <div class="campo"><label for="tipo_anuncio">Tipo de anúncio</label><select name="tipo_anuncio" id="tipo_anuncio">${selectOptions(TIPOS_ANUNCIO, tipoEscolhido, TIPO_LABELS)}</select></div>
           <div class="campo"><label>Placa</label><input type="text" name="placa" value="${escapeHtml(v.placa)}"></div>
@@ -1289,7 +1302,7 @@ function montarRegistroVeiculo(b, fotos, atual) {
     ano_fabricacao: anoFab,
     ano_modelo: anoMod,
     km: b.km ? parseInt(String(b.km).replace(/[^0-9]/g, ''), 10) || 0 : 0,
-    cambio: CAMBIO_OPCOES.includes(b.cambio) ? b.cambio : 'automatico',
+    cambio: CAMBIO_OPCOES.includes(b.cambio) ? b.cambio : null,
     combustivel: COMBUSTIVEL_OPCOES.includes(b.combustivel) ? b.combustivel : null,
     combustivel_confirmado: COMBUSTIVEL_OPCOES.includes(b.combustivel),
     cor: corCanonica(b.cor) || null,
@@ -1304,8 +1317,13 @@ function montarRegistroVeiculo(b, fotos, atual) {
     fonte: b.fonte ? String(b.fonte).trim() : 'Cadastro manual',
     tipo_anuncio: TIPOS_ANUNCIO.includes(b.tipo_anuncio) ? b.tipo_anuncio : (atual?.tipo_anuncio || 'estoque'),
   };
-  if (registro.combustivel_confirmado && Array.isArray(atual?.opcionais)) {
-    registro.opcionais = atual.opcionais.filter(o => !faltouCombustivel([o]));
+  if (Array.isArray(atual?.opcionais)) {
+    let ops = atual.opcionais;
+    if (registro.combustivel_confirmado) ops = ops.filter(o => !faltouCombustivel([o]));
+    // cambio escolhido no painel: tira as notas de cambio a confirmar/deduzido
+    if (registro.cambio) ops = ops.filter(o => !notaCambio(o));
+    else if (!faltouCambio(ops)) ops = [...ops, 'CONFIRMAR CAMBIO - nao informado no anuncio'];
+    if (ops.length !== atual.opcionais.length || ops.some((o, i) => o !== atual.opcionais[i])) registro.opcionais = ops;
   }
   if (fotos && fotos.length) {
     registro.fotos = fotos;
