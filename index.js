@@ -877,6 +877,17 @@ app.get('/veiculos', requireAuth, async (req, res) => {
 });
 
 // ---------- Formulário: novo veículo manual ----------
+// Lista padrão de anos (do próximo ano até 1980) para escolher em vez de digitar.
+// Um ano salvo fora da lista (ex.: digitado errado) continua aparecendo, marcado para conferir.
+function opcoesAno(atual) {
+  const max = new Date().getFullYear() + 1;
+  const anos = [];
+  for (let a = max; a >= 1980; a--) anos.push(a);
+  const n = parseInt(atual, 10);
+  const extra = n && !anos.includes(n) ? `<option value="${n}" selected>${n} (conferir)</option>` : '';
+  return extra + anos.map((a) => `<option value="${a}"${a === n ? ' selected' : ''}>${a}</option>`).join('');
+}
+
 function formularioVeiculo({ titulo, acao, v, erro, ok }) {
   v = v || {};
   const fotos = Array.isArray(v.fotos) ? v.fotos : [];
@@ -914,8 +925,8 @@ function formularioVeiculo({ titulo, acao, v, erro, ok }) {
         <div class="form-grid">
           <div class="campo"><label for="marca">Marca *</label><select id="marca" name="marca" required><option value="">Selecione</option>${v.marca ? `<option value="${escapeHtml(v.marca)}" selected>${escapeHtml(v.marca)}</option>` : ''}</select><div class="fipe-resultado" id="marca-fipe" aria-live="polite"></div></div>
           <div class="campo"><label for="modelo">Modelo *</label><select id="modelo" name="modelo" required><option value="">${v.marca ? 'Selecione' : 'Selecione a marca primeiro'}</option>${v.modelo ? `<option value="${escapeHtml(v.modelo)}" selected>${escapeHtml(v.modelo)}</option>` : ''}</select><div class="fipe-resultado" id="modelo-fipe" aria-live="polite"></div></div>
-          <div class="campo"><label>Ano fabricação *</label><input type="number" name="ano_fabricacao" value="${v.ano_fabricacao || ''}" required></div>
-          <div class="campo"><label>Ano modelo</label><input type="number" name="ano_modelo" value="${v.ano_modelo || ''}" placeholder="(igual ao de fabricação se vazio)"></div>
+          <div class="campo"><label for="ano_fabricacao">Ano fabricação *</label><select id="ano_fabricacao" name="ano_fabricacao" required><option value="">Selecione</option>${opcoesAno(v.ano_fabricacao)}</select></div>
+          <div class="campo"><label for="ano_modelo">Ano modelo</label><select id="ano_modelo" name="ano_modelo"><option value="">Igual ao de fabricação</option>${opcoesAno(v.ano_modelo)}</select></div>
           <div class="campo"><label>Km</label><input type="number" name="km" value="${v.km || 0}"></div>
           <div class="campo"><label for="cor">Cor</label><select id="cor" name="cor"><option value="">Não informada</option>${selectOptions(coresVisiveis, corEscolhida)}</select></div>
           <div class="campo"><label>Câmbio</label><select name="cambio"><option value="">Não informado</option>${selectOptions(CAMBIO_OPCOES, cambioNoFormulario(v))}</select></div>
@@ -1008,6 +1019,9 @@ function formularioVeiculo({ titulo, acao, v, erro, ok }) {
           if (!ctrl.signal.aborted) { ultimaConsulta=''; avisoCombustiveis.textContent='FIPE indisponível agora. A lista manual continua disponível.'; }
         }
       }
+      const comboAnoFab = document.getElementById('ano_fabricacao');
+      const comboAnoMod = document.getElementById('ano_modelo');
+      comboAnoFab.addEventListener('change', () => { if (!comboAnoMod.value) { comboAnoMod.value = comboAnoFab.value; consultarCombustiveis(); } });
       camposFipe.forEach(el=>el.addEventListener('change', consultarCombustiveis));
       consultarCombustiveis();
 
